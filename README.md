@@ -84,8 +84,8 @@ Stock builds meant **9–13 FPS cutscenes, WDDM stalls, blurry upscaling, and di
 
 ## Quick Start (Windows)
 
-### Plug & Play (Recommended — Prebuilt Release)
-1. Download and extract **`AlchemistVI-v0.3.0-win64.zip`** from **Releases** — all redistributable runtime DLLs are already included in the folder.
+### Prebuilt Release
+1. Download and extract **`AlchemistVI-v1-win64.zip`** from **Releases** — all redistributable runtime DLLs are already included in the folder.
 2. Double-click **`AlchemistVI.exe`**.
 3. On first run, select your `game_scarlett_master.exe` in the Windows file picker (saved to `game-path.local.cmd` so you won't be asked again; run `AlchemistVI.exe --pick-game` anytime to change it).
 4. The game launches directly with the **shader compilation progress screen** visible and all Intel Arc A750 defaults preconfigured. Press **F10** in-game to change any setting live (resolution, upscaler, frame gen, RT, Crowd/Traffic density) and **F9** for the performance overlay.

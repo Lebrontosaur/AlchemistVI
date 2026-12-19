@@ -84,15 +84,15 @@ Stock builds meant **9–13 FPS cutscenes, WDDM stalls, blurry upscaling, and di
 
 ## Quick Start (Windows)
 
-### Easiest Way — Double-Click `AlchemistVI.exe`
-1. Download and extract the latest release zip from **Releases** (`AlchemistVI-v0.2.0-win64.zip`).
-2. Double-click **`AlchemistVI.exe`** — it automatically opens the built-in **Setup & Launcher** page in your browser (`127.0.0.1`).
-3. Click **Auto-Download All Missing** (fetches official DirectX 12 Agility SDK, DXC, SDL3, and Intel XeSS SDK directly from NuGet / GitHub Releases) **or** drag-and-drop any `.dll` / `.zip` / `.nupkg` files onto the page. AlchemistVI verifies x64 (`AMD64`) binaries and places them into the right folders automatically.
-4. Pick your `game_scarlett_master.exe`, optionally click **Set TdrDelay = 10s (Admin)** once (prevents Windows' 2s GPU timeout resets), then click **Launch Game**.
+### Plug & Play (Recommended — Prebuilt Release)
+1. Download and extract **`AlchemistVI-v0.3.0-win64.zip`** from **Releases** — all redistributable runtime DLLs are already included in the folder.
+2. Double-click **`AlchemistVI.exe`**.
+3. On first run, select your `game_scarlett_master.exe` in the Windows file picker (saved to `game-path.local.cmd` so you won't be asked again; run `AlchemistVI.exe --pick-game` anytime to change it).
+4. The game launches directly with the **shader compilation progress screen** visible and all Intel Arc A750 defaults preconfigured. Press **F10** in-game to change any setting live (resolution, upscaler, frame gen, RT, Crowd/Traffic density) and **F9** for the performance overlay.
 
-*(You can also run `run-quality.cmd "D:\Path\To\game_scarlett_master.exe"` directly from the command line.)*
+*(Tip: on first launch, wait for the shader compilation progress bar to finish before expecting smooth FPS — subsequent launches reuse your compiled cache.)*
 
-### Build from Source
+### Build from Source (Manual Runtime Links)
 Requirements:
 - Rust toolchain (pinned in `rust-toolchain.toml`)
 - Visual Studio 2022 Build Tools (MSVC C++ x64) + Windows 10/11 SDK (`dxc.exe`)
@@ -100,10 +100,18 @@ Requirements:
 ```bat
 cargo build --release --locked -p larp
 ```
-Output: `target\release\AlchemistVI.exe`. Run it directly to open the Setup & Launcher UI (which auto-detects the repo root and `target\shader-replace\`).
+Output: `target\release\AlchemistVI.exe`. When building from source, place these x64 runtime files alongside `target\release\AlchemistVI.exe`:
+
+| Component | Official Download Link | Target Path |
+| --- | --- | --- |
+| **DirectX 12 Agility SDK 1.620+** | [Microsoft.Direct3D.D3D12 (NuGet)](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12) | `D3D12\D3D12Core.dll`, `D3D12\d3d12SDKLayers.dll` |
+| **DirectX Shader Compiler (DXC)** | [DirectXShaderCompiler Releases](https://github.com/microsoft/DirectXShaderCompiler/releases/latest) | `dxil.dll`, `dxcompiler.dll` |
+| **SDL3 Runtime** | [libsdl-org/SDL Releases](https://github.com/libsdl-org/SDL/releases/latest) | `SDL3.dll` |
+| **Intel XeSS SDK 3.0+** | [intel/xess Releases](https://github.com/intel/xess/releases/latest) | `xess\libxess.dll`, `xess\libxess_fg.dll`, `xess\libxell.dll` |
+| **AMD FidelityFX FSR *(Optional)*** | [FidelityFX-SDK Releases](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases) | `fsr\amd_fidelityfx_*.dll` |
 
 ### Recommended One-Time GPU Timeout Fix (Prevents `0x887A0006` TDR Spikes)
-Windows defaults to a 2-second GPU timeout (`TdrDelay`). Either click the button inside the launcher UI, or run once in an **Administrator** terminal and reboot:
+Windows defaults to a 2-second GPU timeout (`TdrDelay`). Run once in an **Administrator** terminal, then reboot:
 ```bat
 AlchemistVI.exe tdr --delay 10
 ```

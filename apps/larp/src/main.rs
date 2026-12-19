@@ -33,8 +33,8 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
+mod direct_launch;
 mod inspect;
-mod launcher;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -102,6 +102,9 @@ struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
+    /// Re-select the game executable (`game_scarlett_master.exe`) before launching.
+    #[arg(long)]
+    pick_game: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -295,15 +298,6 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
-    /// Open the interactive Setup & Launcher web page in your default browser.
-    Launcher {
-        /// Local TCP port to bind on 127.0.0.1 (0 picks a free port automatically).
-        #[arg(long, default_value_t = 0)]
-        port: u16,
-        /// Do not automatically open the browser (prints the URL instead).
-        #[arg(long)]
-        no_browser: bool,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -341,8 +335,23 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     let command = match cli.command {
-        None => return launcher::run(0, false),
-        Some(Command::Launcher { port, no_browser }) => return launcher::run(port, no_browser),
+        None => {
+            let Some(exe) = direct_launch::prepare(cli.pick_game)? else {
+                return Ok(());
+            };
+            Command::Run {
+                exe,
+                unimplemented: Unimplemented::Trap,
+                strict: false,
+                execute: true,
+                console: Some(Console::SeriesS),
+                stream_budget: Some(2600),
+                card_budget: Some(16384),
+                safe: false,
+                safe_strict: false,
+                title_args: Vec::new(),
+            }
+        }
         Some(cmd) => cmd,
     };
     match command {
@@ -556,7 +565,6 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
-        Command::Launcher { .. } => unreachable!("handled before main dispatch"),
     }
 }
 

@@ -32,8 +32,13 @@ if /i "%~1"=="--all" (
     goto :parse_args
 )
 
-set "LARP_EXE=%ROOT%\target\release\larp.exe"
-set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"
+if exist "%ROOT%\larp.exe" (
+    set "LARP_EXE=%ROOT%\larp.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+) else (
+    set "LARP_EXE=%ROOT%\target\release\larp.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"
+)
 set "LARP_DXIL=%ROOT%\dxil.dll"
 set "LARP_CACHE_DIR=%LOCALAPPDATA%\larp\cache"
 set "LARP_DATA_DIR=%LOCALAPPDATA%\larp\data"

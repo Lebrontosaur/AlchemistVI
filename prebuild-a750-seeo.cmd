@@ -32,9 +32,15 @@ if /i "%~1"=="--all" (
     goto :parse_args
 )
 
-if exist "%ROOT%\larp.exe" (
+if exist "%ROOT%\AlchemistVI.exe" (
+    set "LARP_EXE=%ROOT%\AlchemistVI.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+) else if exist "%ROOT%\larp.exe" (
     set "LARP_EXE=%ROOT%\larp.exe"
     set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+) else if exist "%ROOT%\target\release\AlchemistVI.exe" (
+    set "LARP_EXE=%ROOT%\target\release\AlchemistVI.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"
 ) else (
     set "LARP_EXE=%ROOT%\target\release\larp.exe"
     set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"

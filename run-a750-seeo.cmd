@@ -173,13 +173,27 @@ if not defined LARP_GAME_DIR (
 )
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
 
-if exist "%ROOT%\larp.exe" (
+if exist "%ROOT%\AlchemistVI.exe" (
+    set "LARP_EXE=%ROOT%\AlchemistVI.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+    set "LARP_DXIL=%ROOT%\dxil.dll"
+    set "LARP_XESS_PATH=%ROOT%\xess"
+    set "LARP_FSR_PATH=%ROOT%\fsr"
+    set "LARP_SDL_PATH=%ROOT%"
+) else if exist "%ROOT%\larp.exe" (
     set "LARP_EXE=%ROOT%\larp.exe"
     set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
     set "LARP_DXIL=%ROOT%\dxil.dll"
     set "LARP_XESS_PATH=%ROOT%\xess"
     set "LARP_FSR_PATH=%ROOT%\fsr"
     set "LARP_SDL_PATH=%ROOT%"
+) else if exist "%ROOT%\target\release\AlchemistVI.exe" (
+    set "LARP_EXE=%ROOT%\target\release\AlchemistVI.exe"
+    set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"
+    set "LARP_DXIL=%ROOT%\dxil.dll"
+    set "LARP_XESS_PATH=%ROOT%\target\release\xess"
+    set "LARP_FSR_PATH=%ROOT%\target\release\fsr"
+    set "LARP_SDL_PATH=%ROOT%\target\release"
 ) else (
     set "LARP_EXE=%ROOT%\target\release\larp.exe"
     set "LARP_SHADER_REPLACE=%ROOT%\target\shader-replace"

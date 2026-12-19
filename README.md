@@ -84,23 +84,31 @@ Stock builds meant **9–13 FPS cutscenes, WDDM stalls, blurry upscaling, and di
 
 ## Quick Start (Windows)
 
-### 1. Build from Source
+### Easiest Way — Double-Click `AlchemistVI.exe`
+1. Download and extract the latest release zip from **Releases** (`AlchemistVI-v0.2.0-win64.zip`).
+2. Double-click **`AlchemistVI.exe`** — it automatically opens the built-in **Setup & Launcher** page in your browser (`127.0.0.1`).
+3. Click **Auto-Download All Missing** (fetches official DirectX 12 Agility SDK, DXC, SDL3, and Intel XeSS SDK directly from NuGet / GitHub Releases) **or** drag-and-drop any `.dll` / `.zip` / `.nupkg` files onto the page. AlchemistVI verifies x64 (`AMD64`) binaries and places them into the right folders automatically.
+4. Pick your `game_scarlett_master.exe`, optionally click **Set TdrDelay = 10s (Admin)** once (prevents Windows' 2s GPU timeout resets), then click **Launch Game**.
+
+*(You can also run `run-quality.cmd "D:\Path\To\game_scarlett_master.exe"` directly from the command line.)*
+
+### Build from Source
 Requirements:
 - Rust toolchain (pinned in `rust-toolchain.toml`)
 - Visual Studio 2022 Build Tools (MSVC C++ x64) + Windows 10/11 SDK (`dxc.exe`)
-- Runtime files placed alongside `target\release\larp.exe`: `D3D12\` (Agility SDK 1.620), `dxil.dll`, `dxcompiler.dll`, `SDL3.dll`, `xess\` (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`), and optionally `fsr\`.
 
 ```bat
 cargo build --release --locked -p larp
 ```
+Output: `target\release\AlchemistVI.exe`. Run it directly to open the Setup & Launcher UI (which auto-detects the repo root and `target\shader-replace\`).
 
-### 2. Recommended One-Time GPU Timeout Fix (Prevents `0x887A0006` TDR Spikes)
-Windows defaults to a 2-second GPU timeout (`TdrDelay`). Run once in an **Administrator** terminal, then reboot:
+### Recommended One-Time GPU Timeout Fix (Prevents `0x887A0006` TDR Spikes)
+Windows defaults to a 2-second GPU timeout (`TdrDelay`). Either click the button inside the launcher UI, or run once in an **Administrator** terminal and reboot:
 ```bat
-target\release\larp.exe tdr --delay 10
+AlchemistVI.exe tdr --delay 10
 ```
 
-### 3. Launch
+### CLI Launch
 ```bat
 :: Standard daily play (1280x720 -> 1920x1080 XeSS Quality, XeSS-FG 2x, Lite RT)
 run-quality.cmd "D:\Path\To\game_scarlett_master.exe"

@@ -34,6 +34,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod launcher;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -93,16 +94,16 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "AlchemistVI",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "AlchemistVI — Run an Xbox Series title natively on Windows (Intel Arc Alchemist tuned)"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -294,6 +295,15 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Open the interactive Setup & Launcher web page in your default browser.
+    Launcher {
+        /// Local TCP port to bind on 127.0.0.1 (0 picks a free port automatically).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Do not automatically open the browser (prints the URL instead).
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -330,7 +340,12 @@ fn main() -> Result<()> {
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
-    match cli.command {
+    let command = match cli.command {
+        None => return launcher::run(0, false),
+        Some(Command::Launcher { port, no_browser }) => return launcher::run(port, no_browser),
+        Some(cmd) => cmd,
+    };
+    match command {
         Command::Inspect {
             file,
             imports,
@@ -541,6 +556,7 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
+        Command::Launcher { .. } => unreachable!("handled before main dispatch"),
     }
 }
 
@@ -678,11 +694,11 @@ mod tests {
     fn nv_profile_allow_existing_profile_flag_defaults_false_and_parses_opt_in() {
         let default_cli = Cli::try_parse_from(["larp", "nv-profile", "--isolate-dxcache"]).unwrap();
         match default_cli.command {
-            super::Command::NvProfile {
+            Some(super::Command::NvProfile {
                 isolate_dxcache,
                 allow_existing_profile,
                 ..
-            } => {
+            }) => {
                 assert!(isolate_dxcache);
                 assert!(!allow_existing_profile);
             }
@@ -699,12 +715,12 @@ mod tests {
         ])
         .unwrap();
         match opted_in.command {
-            super::Command::NvProfile {
+            Some(super::Command::NvProfile {
                 mb,
                 isolate_dxcache,
                 allow_existing_profile,
                 ..
-            } => {
+            }) => {
                 assert_eq!(mb, Some(2048));
                 assert!(isolate_dxcache);
                 assert!(allow_existing_profile);
@@ -732,7 +748,7 @@ mod tests {
             ("pipelines", ConfigKey::Pipelines),
         ] {
             let parsed = Cli::try_parse_from(["larp", "config", "--get", arg]).unwrap();
-            assert!(matches!(parsed.command, Command::Config { get: Some(k) } if k == expected));
+            assert!(matches!(parsed.command, Some(Command::Config { get: Some(k) }) if k == expected));
         }
         assert!(Cli::try_parse_from(["larp", "config", "--get", "cache"]).is_err());
 

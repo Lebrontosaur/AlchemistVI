@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AlchemistVI — Setup &amp; Launcher</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --bg-card: #121a30;
+    --bg-elev: #182342;
+    --border: #25345c;
+    --text: #eef2ff;
+    --muted: #9aa7c7;
+    --accent: #38bdf8;
+    --gold: #f5b942;
+    --ok: #22c55e;
+    --bad: #ef4444;
+    --warn: #f59e0b;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at 20% 0%, #16244b 0%, var(--bg) 55%);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 24px 20px 40px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.65rem;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 span.vi { color: var(--gold); }
+  .brand .sub {
+    color: var(--muted);
+    font-size: 0.88rem;
+    margin-top: 2px;
+    word-break: break-all;
+  }
+  .header-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+  .pill.ok { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
+  .pill.bad { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35); }
+  .pill.opt { background: rgba(154,167,199,0.14); color: var(--muted); border: 1px solid var(--border); }
+  .pill.warn { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.35); }
+
+  button, a.btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    color: var(--text);
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  }
+  button:hover:not(:disabled), a.btn:hover { background: #213058; border-color: #3d5691; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary {
+    background: linear-gradient(135deg, #2563eb, #0284c7);
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) { background: linear-gradient(135deg, #1d4ed8, #0369a1); }
+  button.gold {
+    background: linear-gradient(135deg, #d97706, #eab308);
+    border-color: #fde047;
+    color: #0b1020;
+  }
+  button.gold:hover:not(:disabled) { background: linear-gradient(135deg, #b45309, #ca8a04); }
+  button.sm, a.btn.sm { padding: 5px 10px; font-size: 0.8rem; }
+
+  .toolbar {
+    margin-top: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .dropzone {
+    margin-top: 14px;
+    border: 2px dashed #32477d;
+    border-radius: var(--radius);
+    background: rgba(18, 26, 48, 0.72);
+    padding: 18px 20px;
+    text-align: center;
+    color: var(--muted);
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
+  }
+  .dropzone.active {
+    border-color: var(--gold);
+    background: rgba(245, 185, 66, 0.10);
+    color: var(--text);
+  }
+  .dropzone strong { color: var(--text); }
+
+  h2 {
+    margin: 26px 0 12px;
+    font-size: 1.05rem;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .card-title { font-weight: 700; font-size: 0.96rem; }
+  .card-detail { font-size: 0.8rem; color: var(--muted); }
+  .file-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 0.76rem;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .file-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--muted);
+    padding: 3px 6px;
+    background: rgba(11,16,32,0.55);
+    border-radius: 6px;
+  }
+  .file-list li.present { color: #bbf7d0; }
+  .file-list li.missing { color: #fecaca; }
+  .card-actions {
+    margin-top: auto;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  .launch-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  .row label {
+    font-size: 0.84rem;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  input[type="text"], select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 0.88rem;
+  }
+  input[type="text"].grow { flex: 1; min-width: 260px; font-family: Consolas, monospace; font-size: 0.82rem; }
+  .log {
+    background: #070b16;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 0.78rem;
+    max-height: 180px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    color: #cbd5e1;
+  }
+  .log .err { color: #fca5a5; }
+  .log .ok { color: #86efac; }
+  .log .info { color: #93c5fd; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Alchemist<span class="vi">VI</span> <span id="readyPill" class="pill warn">Checking...</span></h1>
+      <div class="sub" id="appDirText">Detecting folder...</div>
+    </div>
+    <div class="header-actions">
+      <button onclick="openFolder()">Open App Folder</button>
+      <button onclick="quitLauncher()">Quit Launcher</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <button id="btnDownloadAll" class="primary" onclick="downloadComponent('all')">Auto-Download All Missing</button>
+    <button onclick="pickFolder()">Import from Folder...</button>
+    <button onclick="pickFiles()">Select Files / Zips...</button>
+    <button onclick="refreshStatus()">Refresh Status</button>
+  </div>
+
+  <div id="dropzone" class="dropzone">
+    <strong>Drag &amp; drop</strong> any SDK <code>.zip</code>, Agility SDK <code>.nupkg</code>, or <code>.dll</code> files here &mdash;
+    AlchemistVI verifies x64 binaries and automatically places them into the right folders.
+  </div>
+
+  <h2>Runtime Files &amp; Dependencies</h2>
+  <div id="compGrid" class="grid"></div>
+
+  <h2>Game &amp; Launch Controls</h2>
+  <div class="launch-card">
+    <div class="row">
+      <label for="gameExe" style="min-width:110px;">Game .exe</label>
+      <input id="gameExe" type="text" class="grow" placeholder="D:\Path\To\game_scarlett_master.exe" />
+      <button onclick="pickGame()">Browse .exe</button>
+      <button onclick="saveGame()">Save</button>
+    </div>
+
+    <div class="row">
+      <span style="font-size:0.84rem;color:var(--muted);min-width:110px;">Windows TDR</span>
+      <span id="tdrPill" class="pill warn">Checking...</span>
+      <button class="sm" onclick="fixTdr()">Set TdrDelay = 10s (Admin)</button>
+      <span style="font-size:0.78rem;color:var(--muted);">Prevents 2s GPU timeout resets on heavy scenes (reboot once).</span>
+    </div>
+
+    <div class="row">
+      <label>Upscale
+        <select id="optScale">
+          <option value="quality" selected>XeSS Quality (720p &rarr; 1080p)</option>
+          <option value="balanced">XeSS Balanced (624p)</option>
+          <option value="performance">XeSS Performance (544p)</option>
+          <option value="ultra-quality">XeSS Ultra Quality</option>
+          <option value="native">Native</option>
+        </select>
+      </label>
+      <label>Frame Gen
+        <select id="optFg">
+          <option value="2x" selected>XeSS-FG 2x</option>
+          <option value="3x">XeSS-FG 3x</option>
+          <option value="4x">XeSS-FG 4x</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      <label>Lighting
+        <select id="optMode">
+          <option value="litert" selected>Lite RT (GI)</option>
+          <option value="nort">No RT</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="optProfile" /> Frame Profiler</label>
+      <label><input type="checkbox" id="optDred" /> DRED Crash Dump</label>
+    </div>
+
+    <div class="row">
+      <button id="btnLaunch" class="gold" onclick="launchGame()">Launch Game</button>
+      <button onclick="prebuildShaders()">Prebuild Shaders (4 Shards)</button>
+    </div>
+  </div>
+
+  <h2>Activity Log</h2>
+  <div id="log" class="log"></div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+const logEl = document.getElementById('log');
+
+function log(msg, cls = 'info') {
+  const ts = new Date().toLocaleTimeString();
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = `[${ts}] ${msg}`;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function fmtSize(bytes) {
+  if (!bytes) return '';
+  if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+  if (bytes >= 1024) return (bytes / 1024).toFixed(0) + ' KB';
+  return bytes + ' B';
+}
+
+async function api(method, path, body = undefined, contentType = undefined) {
+  const headers = { 'X-Alchemist-Token': TOKEN };
+  if (contentType) headers['Content-Type'] = contentType;
+  const res = await fetch(path, { method, headers, body });
+  const text = await res.text();
+  try {
+    return { status: res.status, data: JSON.parse(text) };
+  } catch {
+    return { status: res.status, data: { ok: false, message: text || res.statusText } };
+  }
+}
+
+function renderStatus(s) {
+  document.getElementById('appDirText').textContent = `${s.exe_name}  •  ${s.app_dir}`;
+  const readyPill = document.getElementById('readyPill');
+  if (s.ready) {
+    readyPill.className = 'pill ok';
+    readyPill.textContent = 'Ready to Launch';
+  } else {
+    readyPill.className = 'pill bad';
+    readyPill.textContent = 'Setup Needed';
+  }
+
+  const gameInput = document.getElementById('gameExe');
+  if (document.activeElement !== gameInput && s.game_exe !== undefined) {
+    gameInput.value = s.game_exe || '';
+  }
+
+  const tdrPill = document.getElementById('tdrPill');
+  if (s.tdr_delay !== null && s.tdr_delay >= 10) {
+    tdrPill.className = 'pill ok';
+    tdrPill.textContent = `${s.tdr_delay}s (OK)`;
+  } else if (s.tdr_delay !== null) {
+    tdrPill.className = 'pill warn';
+    tdrPill.textContent = `${s.tdr_delay}s (Recommended: 10s)`;
+  } else {
+    tdrPill.className = 'pill warn';
+    tdrPill.textContent = 'Default 2s (Recommended: 10s)';
+  }
+
+  const grid = document.getElementById('compGrid');
+  grid.innerHTML = '';
+  let missingAuto = false;
+
+  for (const c of s.components) {
+    if (c.required && !c.ok && c.can_auto_download) missingAuto = true;
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const pillCls = c.ok ? 'ok' : (c.required ? 'bad' : 'opt');
+    const pillTxt = c.ok ? 'Installed' : (c.required ? 'Missing' : 'Optional');
+
+    const head = document.createElement('div');
+    head.className = 'card-head';
+    head.innerHTML = `<div><div class="card-title">${escapeHtml(c.name)}</div><div class="card-detail">${escapeHtml(c.detail)}</div></div><span class="pill ${pillCls}">${pillTxt}</span>`;
+    card.appendChild(head);
+
+    if (c.files && c.files.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'file-list';
+      for (const f of c.files) {
+        const li = document.createElement('li');
+        li.className = f.exists ? 'present' : (f.required ? 'missing' : '');
+        const icon = f.exists ? 'OK' : (f.required ? 'MISSING' : '--');
+        li.innerHTML = `<span>${escapeHtml(f.path)}</span><span>${f.exists ? fmtSize(f.size) : icon}</span>`;
+        ul.appendChild(li);
+      }
+      card.appendChild(ul);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'card-actions';
+    if (c.can_auto_download) {
+      const btn = document.createElement('button');
+      btn.className = c.ok ? 'sm' : 'sm primary';
+      btn.textContent = c.ok ? 'Re-Download' : 'Auto-Download';
+      btn.onclick = () => downloadComponent(c.id, btn);
+      actions.appendChild(btn);
+    }
+    if (c.url) {
+      const a = document.createElement('a');
+      a.className = 'btn sm';
+      a.href = c.url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = 'Official Download ↗';
+      actions.appendChild(a);
+    }
+    if (actions.children.length) card.appendChild(actions);
+    grid.appendChild(card);
+  }
+
+  document.getElementById('btnDownloadAll').disabled = !missingAuto;
+  document.getElementById('btnLaunch').disabled = !s.ready;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+async function refreshStatus() {
+  if (!TOKEN) {
+    log('Missing session token in URL. Open the exact link printed by AlchemistVI.exe.', 'err');
+    return;
+  }
+  const { status, data } = await api('GET', '/api/status');
+  if (status !== 200) {
+    log(data.message || 'Failed to read status.', 'err');
+    return;
+  }
+  renderStatus(data);
+}
+
+function logReport(data) {
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+  if (data.imported && data.imported.length) log('  Imported: ' + data.imported.join(', '), 'ok');
+  if (data.skipped_non_x64 && data.skipped_non_x64.length) log('  Skipped non-x64: ' + data.skipped_non_x64.join(', '), 'info');
+  if (data.errors && data.errors.length) log('  Errors: ' + data.errors.join(' | '), 'err');
+}
+
+async function downloadComponent(id, btn) {
+  const allBtn = document.getElementById('btnDownloadAll');
+  const prev = btn ? btn.textContent : allBtn.textContent;
+  if (btn) { btn.disabled = true; btn.textContent = 'Downloading...'; }
+  allBtn.disabled = true;
+  log(`Downloading ${id === 'all' ? 'all missing runtime packages' : id} from official sources...`, 'info');
+  const { data } = await api('POST', `/api/download?component=${encodeURIComponent(id)}`);
+  logReport(data);
+  if (btn) { btn.disabled = false; btn.textContent = prev; }
+  await refreshStatus();
+}
+
+async function pickFolder() {
+  log('Opening folder picker...', 'info');
+  const { data } = await api('POST', '/api/pick-folder');
+  logReport(data);
+  await refreshStatus();
+}
+
+async function pickFiles() {
+  log('Opening file picker...', 'info');
+  const { data } = await api('POST', '/api/pick-files');
+  logReport(data);
+  await refreshStatus();
+}
+
+async function pickGame() {
+  const { data } = await api('POST', '/api/pick-game');
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+  await refreshStatus();
+}
+
+async function saveGame() {
+  const val = document.getElementById('gameExe').value.trim();
+  const { data } = await api('POST', '/api/set-game', val, 'text/plain');
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+  await refreshStatus();
+}
+
+async function openFolder() {
+  const { data } = await api('POST', '/api/open-folder');
+  log(data.message || 'Opened folder.', data.ok ? 'ok' : 'err');
+}
+
+async function fixTdr() {
+  const { data } = await api('POST', '/api/fix-tdr');
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+}
+
+async function launchGame() {
+  const qs = new URLSearchParams({
+    scale: document.getElementById('optScale').value,
+    fg: document.getElementById('optFg').value,
+    mode: document.getElementById('optMode').value,
+    profile: document.getElementById('optProfile').checked ? '1' : '0',
+    dred: document.getElementById('optDred').checked ? '1' : '0',
+  });
+  const { data } = await api('POST', '/api/launch', qs.toString(), 'application/x-www-form-urlencoded');
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+}
+
+async function prebuildShaders() {
+  const { data } = await api('POST', '/api/prebuild');
+  log(data.message || 'Done.', data.ok ? 'ok' : 'err');
+}
+
+async function quitLauncher() {
+  await api('POST', '/api/quit');
+  log('Launcher stopped. You can close this tab.', 'info');
+}
+
+const dz = document.getElementById('dropzone');
+['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => {
+  e.preventDefault();
+  dz.classList.add('active');
+}));
+['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => {
+  e.preventDefault();
+  dz.classList.remove('active');
+}));
+dz.addEventListener('drop', async e => {
+  const files = Array.from(e.dataTransfer.files || []);
+  if (!files.length) return;
+  for (const f of files) {
+    log(`Uploading ${f.name} (${fmtSize(f.size)})...`, 'info');
+    const buf = await f.arrayBuffer();
+    const { data } = await api('POST', `/api/upload?filename=${encodeURIComponent(f.name)}`, buf, 'application/octet-stream');
+    logReport(data);
+  }
+  await refreshStatus();
+});
+
+log('AlchemistVI Setup & Launcher initialized.', 'ok');
+refreshStatus();
+</script>
+</body>
+</html>

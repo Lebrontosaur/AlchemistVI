@@ -611,9 +611,19 @@ fn emit_trace_ray_inline(
     s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
 }
 
+/// Whether the f32 `v` is no NaN, by its bits.
+fn not_nan(s: &mut crate::emit::shader::Shader, c: usize, v: V) -> V {
+    let bits = s.m.cast(c, Cast::Bitcast, v, s.t.i32);
+    let magnitude = s.m.i32(0x7FFF_FFFF);
+    let abs = s.m.bin(c, Bin::And, bits, magnitude);
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    s.m.cmp(c, pred::IULE, abs, inf)
+}
+
 /// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
-/// even when floating-point comparisons flush subnormals.
+/// even when floating-point comparisons flush subnormals. NaNs are told from the bits too:
+/// Intel's Windows compiler takes `fcmp ord` as always true.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -644,11 +654,12 @@ fn emit_ray_valid(
         // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
         let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
         let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
-        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        let (min_ordered, max_ordered) = (not_nan(s, c, tmin), not_nan(s, c, tmax));
+        let ordered = s.m.bin(c, Bin::And, min_ordered, max_ordered);
         (s.m.bin(c, Bin::And, ordered, in_order), clamped)
     };
     for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        let ordered = not_nan(s, c, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
     (valid, clamped_tmin)

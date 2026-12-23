@@ -1259,9 +1259,9 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput and,
-/// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
-/// way.
+/// The host's input: pads from SDL when it starts, else from XInput; unless
+/// `LARP_DUALSENSE=0`, PlayStation pads over HID beside either, which alone
+/// gives them trigger effects, the light bar and haptics; the keyboard always.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
@@ -1979,6 +1979,51 @@ mod host {
         }
     }
 
+    /// Reads the open PlayStation HID pads into `pads` (none with
+    /// `LARP_DUALSENSE=0`); the first call starts looking for them.
+    pub(super) fn playstation_pads(pads: &mut Vec<(u64, PadState)>) {
+        if super::playstation::mode() == super::playstation::Mode::Off {
+            pads.clear();
+        } else {
+            super::playstation::pads_into(pads);
+        }
+    }
+
+    /// Another host pad holds `slot`: the PlayStation pad there, if any, may
+    /// take a free one. Called for every such slot before
+    /// [`playstation_pad`] is asked about any.
+    pub(super) fn release_playstation(slot: usize) {
+        ps_slot(slot, u64::MAX);
+    }
+
+    /// The PlayStation HID pad of a slot no other host pad holds: the one
+    /// already there, else one without a slot.
+    pub(super) fn playstation_pad(slot: usize, pads: &[(u64, PadState)]) -> Option<PadState> {
+        let owner = |i: usize| PS_SLOT_IDS[i].load(Ordering::Relaxed);
+        let Some((id, pad)) = super::playstation::hid_for_slot(slot, pads, owner) else {
+            release_playstation(slot);
+            return None;
+        };
+        ps_slot(slot, id);
+        observe_host_pad(slot, &pad);
+        if pad.pressed() {
+            note_input(LastInput::PlayStationPad);
+            mouse::note_pad_activity();
+        }
+        Some(pad)
+    }
+
+    /// Sends motor speeds to the PlayStation HID pad in `slot`; `false` when
+    /// the slot is not one's.
+    pub(super) fn rumble_playstation(slot: usize, low: u16, high: u16) -> bool {
+        let id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+        if id == u64::MAX {
+            return false;
+        }
+        super::playstation::rumble(id, low, high);
+        true
+    }
+
     fn xinput_state(slot: usize, packets: &mut Packets) -> Option<XINPUT_STATE> {
         if CONNECTED[slot].load(Ordering::Relaxed) {
             let mut state = XINPUT_STATE::default();
@@ -2018,14 +2063,10 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
+                playstation_pads(&mut self.ps_cache);
                 self.xinput = super::playstation::read_xinput_slots(
                     |i| xinput_state(i, &mut self.packets),
-                    |i| ps_slot(i, u64::MAX),
+                    release_playstation,
                 );
             }
             // Publish readings in slot order so automatic button prompts follow
@@ -2038,19 +2079,7 @@ mod host {
                 self.packets.read(slot, state.dwPacketNumber, down, &pad);
                 return Some(pad);
             }
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
-                ps_slot(slot, ps_id);
-                observe_host_pad(slot, &ps_pad);
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                    mouse::note_pad_activity();
-                }
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            playstation_pad(slot, &self.ps_cache)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2059,9 +2088,7 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
+                if rumble_playstation(slot, low, high) {
                     return;
                 }
                 let speeds = XINPUT_VIBRATION {
@@ -2117,6 +2144,24 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+
+        #[test]
+        fn a_playstation_pad_keeps_its_slot_until_another_pad_takes_it() {
+            let rest = PadState::default();
+            let pads = [(7, rest)];
+            let slots = || std::array::from_fn::<_, PADS, _>(|slot| playstation_pad(slot, &pads).is_some());
+            assert_eq!(slots(), [true, false, false, false]);
+            assert_eq!(slots(), [true, false, false, false]);
+            // An SDL pad comes into its slot: the title still sees it, once.
+            release_playstation(0);
+            assert_eq!(playstation_pad(1, &pads), Some(rest));
+            assert_eq!(playstation_pad(2, &pads), None);
+            assert!(!rumble_playstation(0, 0, 0));
+            assert!(rumble_playstation(1, 0, 0));
+            // The pad went: nothing is left to rumble.
+            assert_eq!(playstation_pad(1, &[]), None);
+            assert!(!rumble_playstation(1, 0, 0));
         }
     }
 

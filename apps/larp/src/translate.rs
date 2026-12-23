@@ -188,6 +188,11 @@ pub fn run(
     if let Ok(v) = std::env::var("LARP_HOST_INTEL") {
         larp_shader::emit::set_host_intel(matches!(v.trim(), "1" | "true" | "on"));
     }
+    // `LARP_HOST_NATIVE_16BIT=1`: translate as for a host with SM 6.2 native 16-bit shader
+    // ops (as the runtime does on such a card), so native `half` f16 ALU is emitted.
+    if let Some(on) = larp_core::switch::asked("LARP_HOST_NATIVE_16BIT") {
+        larp_shader::emit::set_host_native_16bit(on);
+    }
     let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
         let s = v.trim();
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")

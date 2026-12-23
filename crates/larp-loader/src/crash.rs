@@ -386,7 +386,7 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -394,6 +394,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // The frame batch take that found no free context: waits for one and
+    // retries it ([`crate::frame_batch_take`]).
+    // SAFETY: the system passed a non-null exception record above.
+    let fault = unsafe { &*pointers.ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT
+        // SAFETY: the faulting thread's context, for the exception being dispatched.
+        && crate::frame_batch_take::recover(fault, unsafe { &mut *pointers.ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on

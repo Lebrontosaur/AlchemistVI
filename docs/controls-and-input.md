@@ -103,7 +103,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (build `1.0.2.1`), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
-   - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by larp's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Larp\bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and larp's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
+   - **With `SDL3.dll` too:** SDL is told to leave Sony's own pads (DualShock 4, DualSense, DualSense Edge) alone, and larp's own HID reader takes them beside SDL's other pads. `play.log` then says `host pads: PlayStation pads are left to the HID reader` and, when one connects, `PlayStation pad connected`. `LARP_DUALSENSE=0` gives them back to SDL: PlayStation prompts, but no trigger effects, light bar or haptics.
 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
    - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
@@ -127,9 +127,9 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts follow the last device used** with `LARP_CONTROLS=auto`. A pad read through SDL cannot say it is a PlayStation pad, so it gets Xbox prompts unless a PlayStation pad was seen over HID at start; force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'playstation'`. With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
+- **Button prompts follow the last device used** with `LARP_CONTROLS=auto`. Sony's pads, and others SDL knows as PlayStation pads, get PlayStation prompts. A pad that a remapper shows as an Xbox one gets Xbox prompts; force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'playstation'`. With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
-- **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
+- **A PlayStation-style pad that is not Sony's is read by SDL** and gets no adaptive triggers or light bar effects (see section 2).
 
 ### Steam Controller (2026 / Gen 2) on Windows
 

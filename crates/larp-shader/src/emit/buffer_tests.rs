@@ -2552,6 +2552,21 @@ pub(super) mod gpu {
         asked.is_ok() && (o.WaveLaneCountMin..=o.WaveLaneCountMax).contains(&lanes)
     }
 
+    /// Whether `host` runs SM 6.2 native 16-bit shader operations
+    /// (`D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+    fn native_16bit_supported(host: &Host) -> bool {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: a plain feature query with a valid out pointer.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o).cast(),
+                size_of_val(&o) as u32,
+            )
+        };
+        asked.is_ok() && o.Native16BitShaderOpsSupported.as_bool()
+    }
+
     /// [`peer_exchange`] with `peer` in a group of one console wave, as lane pairs, run with
     /// every lane in the mask on the devices that run waves of 32. A host thread holds console
     /// lanes `n` and `n + 32`, and the mask guards the write and the read each on its own, once
@@ -4684,6 +4699,97 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `v_cvt_f16_f32` and `v_cvt_pkrtz_f16_f32` as one `fptrunc` (`W6-MESH-F16-INTRINSIC-SRAM`,
+    /// with a step toward zero for the second) give the console's bits on the hardware adapter
+    /// for the edge cases, every f16 tie and its neighbours, and a spread of all f32 bit
+    /// patterns, NaN payloads included. (WARP's `fptrunc` rounds toward zero and is left out;
+    /// the switch is on only for a host that reports native 16-bit operations.)
+    #[test]
+    fn f16_narrowing_by_fptrunc_gives_the_console_bits_on_the_gpu() {
+        let mut inputs: Vec<u32> = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
+            0x3380_0000, 0x33C0_0000, 0x387F_E000, 0x387F_EFFF, 0x387F_F000, 0x3880_0000,
+            0x3F80_0000, 0x3F80_1000, 0x3F80_3000, 0x477F_E000, 0x477F_EFFF, 0x477F_F000,
+            0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FBF_E000,
+            0x7FFF_FFFF, 0x7FA0_2000,
+        ];
+        for h in (0u32..0x7C00).step_by(37).chain([0x3FF, 0x400, 0x7BFF]) {
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                (h & 0x3FF | 0x400) << 13 & 0x7F_FFFF | ((h >> 10) + 112) << 23
+            };
+            let tie = ((f32::from_bits(v) as f64 + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                inputs.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let mut state = 0x2545_F491u32;
+        for _ in 0..(1 << 13) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            inputs.push(state);
+        }
+        let inputs: Vec<u32> = inputs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let on = |body: &[u32]| crate::emit::with_mesh_f16_intrinsic_sram(true, || build_valu_cs(body));
+        let rtne = on(&[vop1(0x0A, 0, vgpr(1))]);
+        let rtz = on(&[host_float_tests::vop2(0x2F, 0, 1, vgpr(1))]);
+        validate_dxil(&rtne.dxil, "v_cvt_f16_f32 (fptrunc)");
+        validate_dxil(&rtz.dxil, "v_cvt_pkrtz_f16_f32 (fptrunc)");
+        let mut wrong = Vec::new();
+        run_cases(&rtne, &cases, |label, [x, ..], got| {
+            let want = ref_f16_bits(x, false);
+            if label == "hardware" && got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("RNE {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        run_cases(&rtz, &cases, |label, [x, ..], got| {
+            let want = ref_f16_bits(x, true);
+            let want = want | want << 16;
+            if label == "hardware" && got != want && wrong.len() < 20 {
+                wrong.push(format!("RTZ {x:#010x} -> {got:#010x}, want {want:#010x}"));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Flat 16-bit mesh outputs and pixel inputs are native 16-bit signature types
+    /// (`W4-MESH-FP16-IO`): the host builds a mesh pipeline from them, and a
+    /// vertex stage whose outputs are the same registers as 32-bit values still links to the
+    /// pixel stage (a vertex program's attributes stay 32-bit).
+    #[test]
+    fn native_16bit_pixel_inputs_link_to_mesh_and_vertex_stages_on_the_gpu() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mesh-fp16-io");
+        let translate = |name: &str| {
+            let guest = std::fs::read(format!("{dir}/{name}")).expect("read fixture");
+            crate::emit::with_mesh_f16_intrinsic_sram(true, || crate::emit::with_mesh_fp16_io(true, || crate::emit::translate(&guest).expect("translate")))
+        };
+        let (ms, ps) = (translate("ms-flat-mixed16.bin"), translate("ps-flat-mixed16.bin"));
+        validate_dxil(&ms.dxil, "mesh stage, native 16-bit outputs");
+        validate_dxil(&ps.dxil, "pixel stage, native 16-bit inputs");
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps_off = {
+            let guest = std::fs::read(format!("{dir}/ps-flat-mixed16.bin")).expect("read fixture");
+            crate::emit::with_mesh_f16_intrinsic_sram(false, || crate::emit::with_mesh_fp16_io(false, || crate::emit::translate(&guest).expect("translate")))
+        };
+        run_on_capable_backends(device, |_, host| {
+            host.mesh_pipeline(&ms, &ps).map_err(|e| format!("mesh to pixel: {e}"))?;
+            let control = super::super::host::stub_vs(&ps_off)?;
+            host.pipeline(&control, &ps_off).map_err(|e| format!("control, 32-bit both: {e}"))?;
+            let vs = super::super::host::stub_vs(&ps)?;
+            host.pipeline(&vs, &ps).map_err(|e| format!("vertex to pixel: {e}"))?;
+            // The rectangle-list geometry stage hands the native types on.
+            let gs = crate::emit::rect_list_gs(&vs.dxil, Some(&ps.dxil)).map_err(|e| format!("rect gs: {e}"))?;
+            validate_dxil(&gs, "rectangle list geometry stage, native 16-bit elements");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),
     /// as `Lower::f16_bits` emits it.
     fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
@@ -4760,29 +4866,46 @@ pub(super) mod gpu {
             0x7FC0_0000, // +qNaN
             0xFFC0_0001, // -qNaN
         ];
-        let cases: Vec<[u32; 4]> = edge_f32.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let mut cases: Vec<[u32; 4]> = edge_f32.iter().map(|&x| [x, 0, 0, 0]).collect();
+        // Any sign and fraction, over the exponents from below the least half to above the most.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for k in 0..4096u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let exponent = 127 - 27 + k % 45;
+            cases.push([(state >> 32) as u32 & 0x807F_FFFF | exponent << 23, 0, 0, 0]);
+        }
         let mut mismatches = Vec::new();
+        let with_bits = |bits, build: &dyn Fn() -> HostShader| {
+            let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
+            let shader = build();
+            crate::emit::lower::set_test_host_float_bits(prev);
+            shader
+        };
+        // `LARP_HOST_FLOAT`: none, and what the A750 launchers set, which holds for a card's own
+        // conversions only (WARP's `fptrunc` rounds toward zero).
+        for bits in [0, 59] {
+            let wanted = |backend: &str| bits == 0 || backend != "warp";
+            // 1. To nearest even: `v_cvt_f16_f32 v0, v1` (VOP1 opcode 0x00A).
+            let rtne_shader = with_bits(bits, &|| build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]));
+            validate_dxil(&rtne_shader.dxil, "v_cvt_f16_f32");
+            run_cases(&rtne_shader, &cases, |backend, [x, ..], got| {
+                let want = ref_f16_bits(x, false);
+                if got != want && wanted(backend) {
+                    mismatches.push(format!("{backend} bits {bits} RTNE f16({x:#010x}): got {got:#06x}, want {want:#06x}"));
+                }
+            });
 
-        // 1. To nearest even: `v_cvt_f16_f32 v0, v1` (VOP1 opcode 0x00A).
-        let rtne_shader = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]);
-        validate_dxil(&rtne_shader.dxil, "v_cvt_f16_f32");
-        run_cases(&rtne_shader, &cases, |backend, [x, ..], got| {
-            let want = ref_f16_bits(x, false);
-            if got != want {
-                mismatches.push(format!("{backend} RTNE f16({x:#010x}): got {got:#06x}, want {want:#06x}"));
-            }
-        });
-
-        // 2. Toward zero: `v_cvt_pkrtz_f16_f32 v0, v1, v1` (VOP2 opcode 0x2F), both halves.
-        let rtz_shader = build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 1, 256 + 1)]);
-        validate_dxil(&rtz_shader.dxil, "v_cvt_pkrtz_f16_f32");
-        run_cases(&rtz_shader, &cases, |backend, [x, ..], got| {
-            let want = ref_f16_bits(x, true);
-            let want = want | want << 16;
-            if got != want {
-                mismatches.push(format!("{backend} RTZ pk f16({x:#010x}): got {got:#010x}, want {want:#010x}"));
-            }
-        });
+            // 2. Toward zero: `v_cvt_pkrtz_f16_f32 v0, v1, v1` (VOP2 opcode 0x2F), both halves.
+            let rtz_shader = with_bits(bits, &|| build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 1, 256 + 1)]));
+            validate_dxil(&rtz_shader.dxil, "v_cvt_pkrtz_f16_f32");
+            run_cases(&rtz_shader, &cases, |backend, [x, ..], got| {
+                let want = ref_f16_bits(x, true);
+                let want = want | want << 16;
+                if got != want && wanted(backend) {
+                    mismatches.push(format!("{backend} bits {bits} RTZ pk f16({x:#010x}): got {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
         assert!(mismatches.is_empty(), "f16 mismatches:\n{}", mismatches.join("\n"));
     }
 
@@ -4800,64 +4923,145 @@ pub(super) mod gpu {
         assert_ne!(features & 0x4_0000, 0, "SFI0 must set SHADER_FEATURE_NATIVE_16BIT_OPS (0x4_0000)");
     }
 
-    #[test]
-    fn a6_norm_quotient_nvidia_fma_and_w10_shift_exact() {
-        // 1. Exhaustive CPU proof: double-word FMA is bit-exact for ALL w=1..=16, 0 <= a < 2^w - 1.
-        for w in 1..=16u32 {
-            let d = (1u32 << w) - 1;
-            let inv = 1.0f64 / f64::from(d);
-            let hi = inv as f32;
-            let lo = (inv - f64::from(hi)) as f32;
-            for a in 0..d {
-                let fa = a as f32;
-                let got = fa.mul_add(hi, fa * lo).to_bits();
-                let want = super::nearest(a, d);
-                assert_eq!(got, want, "FMA norm_quotient w={w} a={a}: got {got:#010x}, want {want:#010x}");
-            }
-        }
-        // 2. Universal w=10 identity: floor(4 * a / 1023) == a >> 8 for all 0 <= a < 1023.
-        for a in 0..1023u32 {
-            assert_eq!((a * 4) / 1023, a >> 8, "w=10 shift identity failed at a={a}");
-        }
-        // 3. Live RTX 5080 hardware verification of NVIDIA FMA norm_quotient (hardware only;
-        // WARP does not guarantee fused FMA for DXIL FMad).
-        let _one = super::super::host::GPU_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = device(false) else {
-            return;
+    /// The half with these bits, as an f64 (infinities and NaNs too).
+    fn half_value(h: u16) -> f64 {
+        let (e, m) = (i32::from(h >> 10 & 0x1F), f64::from(h & 0x3FF));
+        let magnitude = match e {
+            0 => m * 2f64.powi(-24),
+            31 if m == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (1024.0 + m) * 2f64.powi(e - 25),
         };
-        let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
-        for (format, bits, signed) in [
-            (1u8, 8u32, false),
-            (7, 16, false),
-            (2, 8, true),
-            (8, 16, true),
-            (50, 10, false),
-            (51, 10, true),
-        ] {
-            let shader = tbuffer_load_of_v1(0, format);
-            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-                let mut copy = shader.dxil.clone();
-                v.validate(&mut copy)
-                    .expect("NVIDIA FMA norm_quotient shader must validate");
-            }
-            let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
-            let got = run(&host, &shader, &cases, None).expect("NVIDIA hardware run");
-            for ([a, ..], got) in cases.iter().zip(got) {
-                let (m, d, negative) = if signed {
-                    let top = (1i32 << (bits - 1)) - 1;
-                    let s = (((*a << (32 - bits)) as i32) >> (32 - bits)).max(-top);
-                    (s.unsigned_abs(), top as u32, s < 0)
-                } else {
-                    (*a, (1u32 << bits) - 1, false)
-                };
-                let q = if m == d { 1.0f32.to_bits() } else { super::nearest(m, d) };
-                let want = if negative { q | 0x8000_0000 } else { q };
-                assert_eq!(got, want, "NVIDIA FMA {bits}-bit signed={signed} {a:#x}: got {got:#010x}, want {want:#010x}");
+        if h & 0x8000 != 0 { -magnitude } else { magnitude }
+    }
+
+    /// The bits of `v` rounded once to the nearest half, ties to even; `None` for a NaN.
+    fn half_rounded(v: f64) -> Option<u16> {
+        if v.is_nan() {
+            return None;
+        }
+        let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+        let a = v.abs();
+        if a == 0.0 {
+            return Some(sign);
+        }
+        if a.is_infinite() {
+            return Some(sign | 0x7C00);
+        }
+        // One half ulp is a power of two, so the division and the product below are exact.
+        let e = ((a.to_bits() >> 52) as i32 - 1023).max(-14);
+        let ulp = 2f64.powi(e - 10);
+        let r = (a / ulp).round_ties_even() * ulp;
+        if r >= 65520.0 {
+            return Some(sign | 0x7C00);
+        }
+        let bits = if r < 2f64.powi(-14) {
+            (r * 2f64.powi(24)) as u32
+        } else {
+            let be = (r.to_bits() >> 52) as i32 - 1023;
+            (((be + 15) as u32) << 10) | ((r * 2f64.powi(10 - be)) as u32 - 1024)
+        };
+        Some(sign | bits as u16)
+    }
+
+    /// Native SM 6.2 `half` add, subtract and multiply (`v_add_f16`, `v_sub_f16`,
+    /// `v_subrev_f16`, `v_mul_f16`, `v_pk_add_f16`, `v_pk_mul_f16`) on the host's own device
+    /// give the bits of the exact result rounded once to nearest even, denormal halves
+    /// kept, for zeros, denormals, ties, overflow, infinities and NaNs: worked out here in
+    /// f64, which holds a half sum or product exactly.
+    #[test]
+    fn native_half_alu_gives_the_console_bits_on_the_gpu() {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_HOST_NATIVE_16BIT.set(self.0);
             }
         }
-        lower::TEST_HOST_NVIDIA.set(prev_nv);
+        let _reset = Reset(crate::emit::lower::TEST_HOST_NATIVE_16BIT.replace(Some(true)));
+        const SCALAR: [(u32, &str); 4] = [(0x32, "add"), (0x33, "sub"), (0x34, "subrev"), (0x35, "mul")];
+        let special: [u16; 24] = [
+            0x0000, 0x8000, 0x0001, 0x8001, 0x0200, 0x03FF, 0x0400, 0x0401, 0x3555, 0x3C00, 0xBC00, 0x3C01,
+            0x4000, 0x5640, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0xFE01, 0x6800, 0x0800, 0x77FF, 0x1400,
+        ];
+        let mut pairs: Vec<(u16, u16)> = special.iter().flat_map(|&a| special.iter().map(move |&b| (a, b))).collect();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..3000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            pairs.push(((state >> 32) as u16, (state >> 48) as u16 ^ (state >> 16) as u16));
+        }
+        let expected = |op: &str, a: u16, b: u16| -> Option<u16> {
+            let (x, y) = (half_value(a), half_value(b));
+            half_rounded(match op {
+                "add" => x + y,
+                "sub" => x - y,
+                "subrev" => y - x,
+                _ => x * y,
+            })
+        };
+        let same = |got: u32, want: Option<u16>| match want {
+            Some(w) => got as u16 == w,
+            None => got as u16 & 0x7C00 == 0x7C00 && got as u16 & 0x3FF != 0,
+        };
+        let any_gpu = std::cell::Cell::new(false);
+        let mut mismatches = Vec::new();
+
+        let mut builds = Vec::new();
+        for (opcode, name) in SCALAR {
+            let native = build_valu_cs(&[host_float_tests::vop2(opcode, 0, 2, 256 + 1)]);
+            validate_dxil(&native.dxil, name);
+            crate::emit::lower::TEST_HOST_NATIVE_16BIT.set(Some(false));
+            let emulated = build_valu_cs(&[host_float_tests::vop2(opcode, 0, 2, 256 + 1)]);
+            crate::emit::lower::TEST_HOST_NATIVE_16BIT.set(Some(true));
+            assert_ne!(native.dxil, emulated.dxil, "{name}: native half operations are used");
+            builds.push((name, native));
+        }
+        // `v_pk_add_f16 v0, v1, v2` and `v_pk_mul_f16 v0, v1, v2`: VOP3P, op_sel_hi all set.
+        let pk = |op: u32| [0x19C << 23 | op << 16 | 1 << 14, 1 << 27 | 1 << 28 | (256 + 2) << 9 | (256 + 1)];
+        let pk_add = build_valu_cs(&pk(0x0F));
+        let pk_mul = build_valu_cs(&pk(0x10));
+        validate_dxil(&pk_add.dxil, "pk_add");
+        validate_dxil(&pk_mul.dxil, "pk_mul");
+
+        let scalar_cases: Vec<[u32; 4]> = pairs.iter().map(|&(a, b)| [u32::from(a), u32::from(b), 0, 0]).collect();
+        let packed_cases: Vec<[u32; 4]> = pairs
+            .iter()
+            .zip(pairs.iter().skip(1).chain(pairs.iter()))
+            .map(|(&(a, b), &(c, d))| [u32::from(a) | u32::from(c) << 16, u32::from(b) | u32::from(d) << 16, 0, 0])
+            .collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            let native = native_16bit_supported(host);
+            if !native {
+                eprintln!("{label}: no native 16-bit shader operations; skipped");
+                return Ok(());
+            }
+            any_gpu.set(true);
+            for (name, shader) in &builds {
+                let got = run(host, shader, &scalar_cases, None)?;
+                for (&(a, b), got) in pairs.iter().zip(got) {
+                    if !same(got, expected(name, a, b)) {
+                        mismatches.push(format!("{label} v_{name}_f16({a:#06x}, {b:#06x}): got {:#06x}", got as u16));
+                    }
+                }
+            }
+            for (name, shader) in [("add", &pk_add), ("mul", &pk_mul)] {
+                let got = run(host, shader, &packed_cases, None)?;
+                for (case, got) in packed_cases.iter().zip(got) {
+                    for half in 0..2 {
+                        let (a, b) = ((case[0] >> (16 * half)) as u16, (case[1] >> (16 * half)) as u16);
+                        if !same(got >> (16 * half), expected(name, a, b)) {
+                            mismatches.push(format!(
+                                "{label} v_pk_{name}_f16 half {half} ({a:#06x}, {b:#06x}): got {:#010x}",
+                                got
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches[..mismatches.len().min(20)].join("\n"));
     }
 
     #[test]

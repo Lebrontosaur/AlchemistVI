@@ -223,6 +223,8 @@ pub(crate) fn set_pageable_status(device: &ID3D12Device, pageable: &ID3D12Pageab
 
 pub(crate) fn evict_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable) -> ApplyStatus {
     let objects = [Some(pageable.clone())];
+    // SAFETY: a live object of this device, which the array holds; the
+    // caller has seen that no submitted work still uses it.
     match unsafe { device.Evict(&objects) } {
         Ok(()) => ApplyStatus::Applied,
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => ApplyStatus::Unsupported,
@@ -232,6 +234,7 @@ pub(crate) fn evict_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable) -
 
 pub(crate) fn make_resident_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable) -> ApplyStatus {
     let objects = [Some(pageable.clone())];
+    // SAFETY: a live object of this device, which the array holds.
     match unsafe { device.MakeResident(&objects) } {
         Ok(()) => ApplyStatus::Applied,
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => ApplyStatus::Unsupported,
@@ -239,14 +242,16 @@ pub(crate) fn make_resident_pageable(device: &ID3D12Device, pageable: &ID3D12Pag
     }
 }
 
-pub(crate) fn evict_resource(device: &ID3D12Device, resource: &ID3D12Resource) -> ApplyStatus {
+#[cfg(test)]
+fn evict_resource(device: &ID3D12Device, resource: &ID3D12Resource) -> ApplyStatus {
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
         return ApplyStatus::Failed;
     };
     evict_pageable(device, &pageable)
 }
 
-pub(crate) fn make_resident_resource(device: &ID3D12Device, resource: &ID3D12Resource) -> ApplyStatus {
+#[cfg(test)]
+fn make_resident_resource(device: &ID3D12Device, resource: &ID3D12Resource) -> ApplyStatus {
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
         return ApplyStatus::Failed;
     };

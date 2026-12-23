@@ -79,7 +79,9 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and one title
+//! pass whose own barriers do not suffice, the distant windows'
+//! ([`Wait::WindowMask`]).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
@@ -106,6 +108,7 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 const SYNC_GFX_SHADING: u32 = SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
@@ -559,6 +562,13 @@ impl Global {
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
+/// Whether `g` is one half of a split barrier. The halves of a pair must stay
+/// paired (D3D12 Enhanced Barriers, "Split Barriers"), so a `FULL` entry
+/// beside them does not replace them.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
 impl Global {
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
@@ -846,7 +856,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 read.take(g);
                             } else if let Some((ptr, len)) = bytes {
                                 match crate::shadow::resolve_barrier_buffer(ptr as u64, len, buf_mode == 1) {
-                                    crate::shadow::BarrierTarget::Resources { resources, .. } => {
+                                    crate::shadow::BarrierTarget::Resources(resources) => {
                                         read.orders_indirect |= g.orders_indirect();
                                         for res in resources {
                                             let raw = res.as_raw();
@@ -1069,8 +1079,10 @@ impl Read {
             return;
         }
         if self.kept.contains(&FULL) {
-            self.kept.clear();
-            self.kept.push(FULL);
+            // `FULL` covers every non-split entry; split halves keep their
+            // pairing beside it.
+            self.kept.retain(|&g| has_split(g));
+            self.kept.insert(0, FULL);
             return;
         }
         let mut write = 0usize;
@@ -1157,7 +1169,7 @@ impl Read {
                         self.push_twin_uav_barrier(&twin.colour, r.sync);
                         held = true;
                     }
-                    if let Some(plane) = &twin.plane {
+                    if let Some(plane) = twin.plane_if_made() {
                         self.push_twin_uav_barrier(plane, r.sync);
                         held = true;
                     }
@@ -1169,7 +1181,7 @@ impl Read {
                     self.twins.push((false, at, twin, r.sub));
                 } else if from_uav || to_uav {
                     self.push_twin_uav_barrier(&twin.colour, r.sync);
-                    if let Some(plane) = &twin.plane {
+                    if let Some(plane) = twin.plane_if_made() {
                         self.push_twin_uav_barrier(plane, r.sync);
                     }
                     self.twin_held.push(twin);
@@ -1722,6 +1734,10 @@ pub(crate) enum Wait {
     StructureCopyBefore,
     /// After a copy of a ray-tracing structure.
     StructureCopyAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`): its
+    /// culling dispatch wrote both the arguments and what the shaders read.
+    WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1788,6 +1804,10 @@ impl Wait {
                 sync: [SYNC_COPY_RTAS | SYNC_BUILD_RTAS, SYNC_ALL],
                 access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1802,6 +1822,7 @@ impl Wait {
             Wait::CopyAfter | Wait::BufferCopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1815,6 +1836,7 @@ impl Wait {
             Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -2476,7 +2498,6 @@ fn sanitize_compute_sync(sync: u32) -> u32 {
         | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
         | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
         | D3D12_BARRIER_SYNC_SPLIT.0) as u32;
-    const SYNC_SPLIT: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
     const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
     if sync == SYNC_NONE {
         return SYNC_NONE;
@@ -3865,7 +3886,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const SITE_WINDOW_MASK: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -4033,7 +4055,8 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
+             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} before distant window \
+             draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -4045,6 +4068,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -4372,6 +4396,28 @@ mod tests {
         assert_eq!(after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
         assert_eq!(after.sync[1], SYNC_ALL);
         assert_eq!(after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
+    }
+
+    #[test]
+    fn window_mask_wait_covers_the_argument_fetch_and_shader_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::WindowMask.global();
+        assert!(g.orders_indirect());
+        assert!(g.global_takes());
+        let indirect_and_shaders = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, indirect_and_shaders as u32]);
+        let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
+
+    #[test]
+    fn full_keeps_split_halves_beside_it() {
+        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut read = Read::default();
+        read.kept.extend([g1, FULL, split]);
+        read.coalesce_globals();
+        assert_eq!(read.kept.as_slice(), [FULL, split]);
     }
 
     #[test]

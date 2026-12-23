@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "gi_ultra.rs"]
+mod gi_ultra;
+
 /// The title's window belongs to a title thread, which stops reading its
 /// messages while it waits for pipelines (minutes on a loading screen when
 /// Intel's compiler makes thousands). After 5 s Windows puts a "Not
@@ -46,7 +49,7 @@ pub fn run(
     keep_window_while_busy();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::prepare(&original)?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
@@ -75,6 +78,17 @@ pub fn run(
     crate::open_shader_replacements()?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    // Only the loader's own copy is changed, and only for the one known image.
+    if hash.as_str() == gi_ultra::BUILD {
+        let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
+        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
+        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
+        if table.is_some_and(gi_ultra::repair) {
+            tracing::info!("reflections: Ultra's empty ranges filled in the prepared image");
+        } else {
+            tracing::warn!("reflections: unrecognized quality table, Ultra's ranges left as they are");
+        }
+    }
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
@@ -334,6 +348,9 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The frame-job context pool and the empty-take recovery, before the title runs.
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { crate::batch_contexts::install(&hash, image.base()) };
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -344,12 +361,19 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // After the weather fix, whose hook it shares when that is placed.
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::record_room::install(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
+    #[cfg(not(feature = "diagnostics"))]
+    crate::hooks::stream_rate(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
@@ -360,6 +384,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    if let Some(bench) = larp_game::bench::config_from_env() {
+        // SAFETY: the mapped title image and its size; no title thread runs yet.
+        unsafe { crate::bench::install(bench, &hash, image.base(), image.info().size_of_image as usize) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

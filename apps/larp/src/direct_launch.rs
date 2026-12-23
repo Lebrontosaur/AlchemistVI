@@ -232,7 +232,8 @@ fn apply_defaults(layout: &Layout, game_exe: &Path) {
     // SEEO Alchemist compute/barrier/queue optimizations.
     set_default("LARP_ASYNC_COMPUTE_QUEUE", "auto");
     set_default("LARP_ONE_QUEUE", "0");
-    set_default("LARP_SUBRENDER_WORKERS", "5");
+    set_default("LARP_SUBRENDER_WORKERS", "8");
+    set_default("LARP_TEXTURE_AT_CACHE", "1");
     set_default("LARP_OPT_UNIFIED_CS_ROOTSIG", "1");
     set_default("LARP_OPT_UNIFIED_GFX_ROOTSIG", "1");
     set_default("LARP_OPT_NARROW_INDIRECT", "1");
@@ -244,9 +245,11 @@ fn apply_defaults(layout: &Layout, game_exe: &Path) {
     set_default("LARP_OPT_COPY_REPACK_MAX_GAP", "4096");
     set_default("LARP_TEXTURES_ASIDE", "1");
     set_default("LARP_ALIAS_SHARE", "uav");
+    set_default("LARP_INTEL_DEPTH16_AS_32", "1");
 
     // SEEO Alchemist shader & wave optimizations.
-    set_default("LARP_HOST_FLOAT", "63");
+    // Every float form but the med3 clamp (4), which is not the baseline's for a denormal on the A750.
+    set_default("LARP_HOST_FLOAT", "59");
     set_default("LARP_INTEL_NO_BUF_CLAMP", "1");
     set_default("LARP_SHADER_OPT_CONTIG", "1");
     set_default("LARP_SHADER_OPT_PS", "1");
@@ -264,9 +267,12 @@ fn apply_defaults(layout: &Layout, game_exe: &Path) {
     set_default("LARP_COPY_SLAB_REUSE", "1");
     set_default("LARP_TYPED_ATOMIC64", "1");
     set_default("LARP_INTEL_MESH_SKIP", "0");
+    set_default("LARP_MESH_REST", "0");
     set_default("LARP_CULL_WAIT", "off");
     set_default("LARP_CARD_COPIES_MB", "0");
-    set_default("LARP_KEPT_MIPS_MB", "64");
+    set_default("LARP_KEPT_MIPS_MB", "192");
+    set_default("LARP_KEPT_FLOOR_MB", "192");
+    set_default("LARP_STREAM_RATE", "1");
     set_default("LARP_KEPT_SWEEP", "1");
     set_default("LARP_D3D12_BACKGROUND", "0");
     set_default("LARP_KEEP_DRAWN_PIPELINES", "0");
@@ -288,11 +294,12 @@ fn apply_defaults(layout: &Layout, game_exe: &Path) {
     set_default("LARP_UPSCALER_SCALE", "quality");
     set_default("LARP_MIP_BIAS", "-0.585");
     set_default("LARP_SHARPENING", "0.45");
-    set_default("LARP_FRAME_GENERATION", "2x");
+    set_default("LARP_FRAME_GENERATION", "4x");
     set_default("LARP_FRAME_GENERATOR", "xess");
+    set_default("LARP_XESS_FG_SCENE_CHANGE", "0.95");
     set_default("LARP_DISPLAY_MODE", "borderless");
     set_default("LARP_FRAME_RATE", "60");
-    set_default("LARP_TEXTURE_DETAIL", "1");
+    set_default("LARP_TEXTURE_DETAIL", "0");
 }
 
 /// Validates runtime files, resolves (or picks) the game executable, and applies

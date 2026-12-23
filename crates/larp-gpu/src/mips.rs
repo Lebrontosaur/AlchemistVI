@@ -1,3 +1,7 @@
+// Modified for AlchemistVI, December 2026. Changes Copyright (C) 2026 Lebrontosaur.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional term for those changes under GPL section 7(b): this attribution must be preserved.
+//
 //! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
@@ -565,7 +569,11 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
 /// Places held for the thread that makes textures ahead.
 const AHEAD_PLACES: usize = 16384;
 
-/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// Threads that make textures ahead. A zoom or a cut asks for hundreds of textures at once, and what is not
+/// made when their submission comes is made, or waited for, by the submitting thread.
+const AHEAD_THREADS: usize = 3;
+
+/// Has a thread `larp-mips-ahead` make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
 /// made (`Host::mips_send`). Does not wait for a place in the thread's
 /// queue, nor for the thread to make anything: with no place left
@@ -602,19 +610,24 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> 
     static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
-        let work = move || {
-            crate::host::frame_thread();
-            for hosted in receive {
-                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
-            }
-        };
-        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
-            Ok(_) => Some(send),
-            Err(e) => {
-                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
-                None
+        // The lock is held for the wait for a texture, never while one is made.
+        let receive = Arc::new(Mutex::new(receive));
+        let mut started = 0;
+        for _ in 0..AHEAD_THREADS {
+            let receive = receive.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                while let Some(hosted) = next_ahead(&receive) {
+                    make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+                }
+            };
+            match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!("mip handles: a thread to make textures ahead did not start: {e}"),
             }
         }
+        // (With none, the drains make them.)
+        (started > 0).then_some(send)
     });
     thread.as_ref()
 }
@@ -630,6 +643,11 @@ static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
+}
+
+/// The next texture to make ahead; `None` once nothing can send one.
+fn next_ahead<T>(receive: &Mutex<std::sync::mpsc::Receiver<T>>) -> Option<T> {
+    receive.lock().unwrap_or_else(|e| e.into_inner()).recv().ok()
 }
 
 /// One texture for the thread that makes textures ahead: made with `make`
@@ -1712,9 +1730,9 @@ struct Store {
     limit: u64,
     /// Whether the card was over its soft budget target at the last look.
     over_target: bool,
-    /// Whether the card actually exceeded the hard DXGI budget (`used > budget`);
-    /// when false, a small LRU floor stays warm to prevent destroy+reupload storms.
-    over_budget: bool,
+    /// How far the card's use was past the hard DXGI budget at that look (0: not
+    /// past it): what the kept floor gives up ([`kept_soft_floor`]).
+    over_by: u64,
 }
 
 impl Store {
@@ -1742,6 +1760,8 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_REUSED, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_REUSED_BYTES, s.bytes);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1789,14 +1809,14 @@ impl Store {
             if let Some(f) = crate::cardmem::figures() {
                 self.limit = kept_limit(Some(f.target()), kept_cap());
                 self.over_target = f.used.saturating_add(f.reserve()) > f.target();
-                self.over_budget = f.used > f.budget;
+                self.over_by = f.used.saturating_sub(f.budget);
             } else {
                 self.limit = kept_limit(None, kept_cap());
                 self.over_target = false;
-                self.over_budget = false;
+                self.over_by = 0;
             }
         }
-        if self.looked == Some(frame) && (self.limit == 0 || self.over_budget) {
+        if self.looked == Some(frame) && (self.limit == 0 || (self.over_by > 0 && kept_soft_floor(self.limit, kept_floor(), self.over_by) == 0)) {
             self.by_name.remove(&name);
             self.going.push_back((crate::host::started(), frame, bytes));
             add(DROPPED, 1);
@@ -1849,11 +1869,11 @@ impl Store {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         self.over_target = asked > 0;
-        self.over_budget = f.used > f.budget;
+        self.over_by = f.used.saturating_sub(f.budget);
         if asked == 0 {
             return;
         }
-        let floor = kept_soft_floor(self.limit, self.over_budget);
+        let floor = self.floor();
         let heap_bytes = {
             let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
             crate::texheap::bytes()
@@ -1866,9 +1886,14 @@ impl Store {
         }
     }
 
+    /// What stays kept past the target at the last look ([`kept_soft_floor`]).
+    fn floor(&self) -> u64 {
+        kept_soft_floor(self.limit, kept_floor(), self.over_by)
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
         let cap = if self.over_target {
-            kept_soft_floor(self.limit, self.over_budget)
+            self.floor()
         } else {
             self.limit
         };
@@ -1919,12 +1944,26 @@ impl Store {
     }
 }
 
-/// Small LRU shock absorber kept while VRAM is between the soft target and the
-/// hard DXGI budget so panning/mip cycling does not destroy and re-upload textures every frame.
+/// The textures kept while the card is past its soft target, unless
+/// `LARP_KEPT_FLOOR_MB` says otherwise, so panning does not destroy and
+/// upload the same textures every frame. An 8 GB card with frame generation
+/// is past the target all the time, so there this is the whole cache: aiming
+/// in and out changes the levels of some hundred megabytes of textures, and
+/// a floor that does not hold them has each aim read them all again.
 const KEPT_SOFT_FLOOR: u64 = 24 << 20;
 
-fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
-    if over_budget { 0 } else { limit.min(KEPT_SOFT_FLOOR) }
+/// `LARP_KEPT_FLOOR_MB=<n>`, in MiB (read once); [`KEPT_SOFT_FLOOR`] without it.
+fn kept_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| parse_kept_cap(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref()).unwrap_or(KEPT_SOFT_FLOOR))
+}
+
+/// What stays kept past the target: `floor` under the ceiling `limit`, less
+/// what the use is past the hard budget by (`over_by`). Only that much, not
+/// all of it: the levels an aim brings take the use a little past the budget
+/// just when the ones it replaced are about to be asked for again.
+fn kept_soft_floor(limit: u64, floor: u64, over_by: u64) -> u64 {
+    limit.min(floor).saturating_sub(over_by)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1960,11 +1999,15 @@ mod kept_cap_tests {
     use super::{KEPT_SOFT_FLOOR, kept_limit, kept_soft_floor, parse_kept_cap};
 
     #[test]
-    fn kept_soft_floor_retains_small_lru_under_hard_budget_and_drops_past_budget() {
-        assert_eq!(kept_soft_floor(64 << 20, false), KEPT_SOFT_FLOOR);
-        assert_eq!(kept_soft_floor(8 << 20, false), 8 << 20);
-        assert_eq!(kept_soft_floor(0, false), 0);
-        assert_eq!(kept_soft_floor(64 << 20, true), 0);
+    fn kept_soft_floor_holds_under_the_hard_budget_and_gives_up_what_is_past_it() {
+        assert_eq!(kept_soft_floor(64 << 20, KEPT_SOFT_FLOOR, 0), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_soft_floor(8 << 20, KEPT_SOFT_FLOOR, 0), 8 << 20);
+        assert_eq!(kept_soft_floor(0, KEPT_SOFT_FLOOR, 0), 0);
+        assert_eq!(kept_soft_floor(192 << 20, 192 << 20, 0), 192 << 20);
+        // A little past the budget costs that much; far past it, everything.
+        assert_eq!(kept_soft_floor(192 << 20, 192 << 20, 25 << 20), 167 << 20);
+        assert_eq!(kept_soft_floor(192 << 20, 192 << 20, 192 << 20), 0);
+        assert_eq!(kept_soft_floor(64 << 20, KEPT_SOFT_FLOOR, u64::MAX), 0);
     }
 
     #[test]
@@ -3752,7 +3795,24 @@ mod make_ahead_tests {
     use std::cell::Cell;
     use std::sync::{Arc, Weak};
 
-    use super::make_ahead_of;
+    use super::{make_ahead_of, next_ahead};
+
+    #[test]
+    fn several_threads_take_each_texture_once() {
+        let (send, receive) = std::sync::mpsc::sync_channel(64);
+        let receive = std::sync::Mutex::new(receive);
+        let mut taken: Vec<u32> = std::thread::scope(|s| {
+            let threads: Vec<_> =
+                (0..3).map(|_| s.spawn(|| std::iter::from_fn(|| next_ahead(&receive)).collect::<Vec<u32>>())).collect();
+            for i in 0..200 {
+                send.send(i).unwrap();
+            }
+            drop(send);
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        taken.sort_unstable();
+        assert_eq!(taken, (0..200).collect::<Vec<u32>>());
+    }
 
     #[test]
     fn makes_a_live_unsettled_texture_once() {

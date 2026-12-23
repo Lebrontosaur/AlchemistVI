@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
+mod d2;
+mod uniform_analysis;
+mod uniformity;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -82,6 +85,7 @@ impl Hasher for FxHasher {
 }
 
 pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -98,6 +102,13 @@ enum TypeDef {
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Func(Ty, Vec<Ty>),
+}
+
+/// The group shared memory of a module, as the wave-C barrier passes need it.
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -171,6 +182,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -298,6 +310,15 @@ pub(crate) struct Module {
     /// The selects that scrub a stored NaN, not yet known to be of a float
     /// ([`Module::drop_integer_guards`]).
     guards: Vec<V>,
+    /// `Select` ids emitted by `Lower::legacy_mul` (`select(a == 0 || b == 0, +0.0, a * b)`), for
+    /// the post-FACTS guard removal in `Module::simplify_legacy_mul_guards`. A tag is only a hint:
+    /// the pass re-checks the select's shape.
+    legacy_mul_guards: Vec<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `Module::strip_bounded_loop_guards`.
+    loop_limit_guards: Vec<u32>,
+    /// Whether this module is a pixel shader (helper lanes restrict `WaveReadLaneFirst` waterfalls);
+    /// set by `Module::optimise_for_stage`.
+    pixel: bool,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -1704,6 +1725,76 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    #[inline]
+    pub(super) fn func_name(&self, f: u32) -> &str {
+        self.funcs.get(f as usize).map_or("", |fd| fd.name.as_str())
+    }
+
+    /// Removes instructions matching `pred` from `blocks[block].body`.
+    pub(crate) fn remove_body_insts(&mut self, block: usize, pred: impl Fn(u32) -> bool) {
+        self.blocks[block].body.retain(|&id| !pred(id));
+    }
+
+    /// Replaces every use of `old` across all instructions (phis included) and branch conditions.
+    pub(crate) fn replace_uses(&mut self, old: V, new: V) {
+        if old == new {
+            return;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(cond, _, _)) = &mut blk.term
+                && *cond == old
+            {
+                *cond = new;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 3)
+            .map(|g| match self.types[g.ty.0 as usize] {
+                TypeDef::Array(n, _) => n * 4,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// The module's one `lds` dword array, if it has exactly that.
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if self.types[g.ptr.0 as usize] != TypeDef::Ptr(g.ty, 3) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            None => LdsState::Absent,
+            Some((idx, dwords)) => LdsState::Valid { global: V::Global(idx), dwords },
+        }
+    }
+
     /// An internal constant global initialised with the constant `init`.
     pub fn constant_global(&mut self, name: &str, init: V) -> V {
         let V::Const(i) = init else {
@@ -1754,6 +1845,14 @@ impl Module {
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
+    /// Notes `v`, a compare of a loop's iteration count with `LOOP_LIMIT`, for
+    /// `Module::strip_bounded_loop_guards`. The pass re-checks the shape of every noted compare.
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
+
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
@@ -1826,6 +1925,13 @@ impl Module {
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
+    }
+    /// Tags `v`, the select a legacy multiply emits, as a candidate for
+    /// [`Module::simplify_legacy_mul_guards`].
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
     }
     /// Notes `select`, a `select(is NaN, 0, bits)`, for [`Module::drop_integer_guards`].
     pub fn note_guard(&mut self, select: V) {
@@ -2779,7 +2885,21 @@ impl Module {
         (counts_b0, counts_all, flat_calls, n_reached)
     }
 
+    /// Whether the module uses a `half` or a 16-bit integer type.
+    pub fn uses_16bit(&self) -> bool {
+        self.types.iter().any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16)))
+    }
+
+    /// The module as bitcode in the layout its types call for.
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with(self.uses_16bit())
+    }
+
+    /// The module as bitcode; `native_16bit_layout` is the layout DXC writes for a module with
+    /// native 16-bit types: halves and 16-bit integers at their own size and alignment, rather
+    /// than widened to 32 bits.
+    pub fn write_with(&self, native_16bit_layout: bool) -> Vec<u8> {
         let est_words = self
             .insts
             .len()
@@ -2850,11 +2970,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if native_16bit_layout {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

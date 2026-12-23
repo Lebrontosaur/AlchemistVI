@@ -817,6 +817,24 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     committed_buffer(size, state, what)
 }
 
+/// A buffer of `size` bytes in unordered access for the call `l` records (decoded inputs,
+/// instance arrays), from the spares of [`crate::rt_pool`] when it can. The list holds it:
+/// its pool guard drops, and the buffer goes back to the spares, when the list is reset.
+fn take_transient(l: &HostList, size: u64, what: &'static str) -> Option<crate::rt_pool::Taken> {
+    let (taken, guard) = crate::rt_pool::take(size, |cap| buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what))?;
+    l.hold(Box::new(guard));
+    let was = taken.state();
+    if was != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        // A spare is left in the state its last call transitioned it to.
+        // SAFETY: an open list, a live buffer the list holds.
+        unsafe {
+            l.list.ResourceBarrier(&[transition(&taken.resource, was, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        taken.set_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    Some(taken)
+}
+
 /// A committed device-local buffer for ray tracing (`crate::hostmem::Pool::RayTracing`).
 #[track_caller]
 fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
@@ -2848,8 +2866,12 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = crate::rt_pool::prebuild_info(&inputs, &geometries, || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    });
 }
 
 thread_local! {
@@ -3069,9 +3091,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = crate::rt_pool::prebuild_info(&inputs, &geometries, || {
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            info
+        });
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3443,7 +3468,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
+    // A pooled buffer (`LARP_RT_TRANSIENT_POOL`): held by the list, back to the spares at its reset.
+    let mut pooled: Vec<crate::rt_pool::Taken> = Vec::new();
+    let out = if decoded > 0 { take_transient(l, decoded, "ray tracing decoded inputs") } else { None }.map(|t| {
+        let r = t.resource.clone();
+        pooled.push(t);
+        r
+    });
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
@@ -3487,7 +3518,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, source);
                 l.list.SetComputeRootUnorderedAccessView(2, to);
-                l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                let groups = triangles.div_ceil(2).div_ceil(64).max(1);
+                l.list.Dispatch(groups, 1, 1);
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
             }
             *at += decoded_indices(triangles);
@@ -3511,7 +3543,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    let groups = vertices.div_ceil(64).max(1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -3536,10 +3569,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(taken) = take_transient(l, u64::from(job.count) * 64, "ray tracing instances") else {
             continue;
         };
+        let out = taken.resource.clone();
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
@@ -3579,6 +3612,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
+        pooled.push(taken);
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
@@ -3589,6 +3623,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }));
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
+        for t in &pooled {
+            t.set_state(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         for w in &written {
             l.keep(w);
         }

@@ -366,3 +366,35 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     assert!(res.is_ok(), "root signature serialization failed: {res:?}");
     assert!(blob.is_some());
 }
+
+/// One 16-bit depth step is 2^8 steps of the 24-bit depth that hosts it; the
+/// stream may name the depth format before or after the rasterizer.
+#[test]
+fn d16_stencil_depth_bias_scales_to_24_bit_host_depth_in_either_order() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT;
+    #[repr(C)]
+    struct Raster {
+        kind: u32,
+        desc: D3D12_RASTERIZER_DESC,
+    }
+    let raster = Raster { kind: 10, desc: D3D12_RASTERIZER_DESC { DepthBias: -4, SlopeScaledDepthBias: 1.5, ..Default::default() } };
+    let d16 = [16u32, 118];
+    let d24 = [16u32, 45];
+    let raster_at: *const u8 = std::ptr::from_ref(&raster).cast();
+    for order in [[(10, raster_at), (16, d16.as_ptr().cast())], [(16, d16.as_ptr().cast()), (10, raster_at)]] {
+        let mut g = GraphicsState::default();
+        for (kind, at) in order {
+            // SAFETY: each pointer is a whole subobject of its kind.
+            assert!(unsafe { g.read(kind, at) });
+        }
+        assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+        let want = if super::d16_bias_on() { -1024 } else { -4 };
+        assert_eq!(g.rasterizer.DepthBias, want);
+        assert_eq!(g.rasterizer.SlopeScaledDepthBias, 1.5);
+        // The title's own 24-bit depth keeps its bias as written.
+        // SAFETY: a whole depth format subobject.
+        assert!(unsafe { g.read(16, d24.as_ptr().cast()) });
+        assert_eq!(g.rasterizer.DepthBias, -4);
+    }
+}

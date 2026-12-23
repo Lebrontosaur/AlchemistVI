@@ -36,6 +36,9 @@ mod perm;
 /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
 #[path = "lower/dot.rs"]
 mod dot;
+/// The source lane of a DPP / swizzle quad permutation as one or two integer ops, a child module likewise.
+#[path = "lower/quad_perm.rs"]
+mod quad_perm;
 
 type Why = &'static str;
 
@@ -1027,22 +1030,6 @@ fn lower_with_ieee(parts: &Parts, fixed: &Fixed, ieee: &IeeeUses) -> Result<Lowe
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
-
-/// Exact-product split constants `(hi_bits, lo_bits)` for `a / (2^w - 1)` (`2 <= w <= 16`).
-///
-/// `hi` drops the low `w` mantissa bits of `f32(1 / d)`, leaving `24 - w` significand
-/// bits so `f32(a) * hi` has at most 24 bits (exact, zero rounding error) for every
-/// `|a| < 2^w`. `lo = f32(1.0_f64 / d - f64(hi))`. Together `FMad(fa, hi, fa * lo)`
-/// produces the exact IEEE-754 rounded `a / d` on both fused FMA and unfused mul+add.
-pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
-    debug_assert!((2..=16).contains(&w));
-    let d = (1u64 << w) - 1;
-    let inv = 1.0_f64 / (d as f64);
-    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
-    let hi_f = f32::from_bits(hi_bits);
-    let lo_f = (inv - f64::from(hi_f)) as f32;
-    (hi_bits, lo_f.to_bits())
-}
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
@@ -6662,6 +6649,45 @@ pub fn host_doubles() -> bool {
     HOST_DOUBLES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host device supports SM 6.2 native 16-bit shader operations
+/// (`D3D12_OPTIONS4::Native16BitShaderOpsSupported`): 0 unknown (the offline translator, or
+/// a host that never said: treated as no), 1 yes, 2 no.
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_native_16bit`], whatever [`set_host_native_16bit`] said.
+    pub(crate) static TEST_HOST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records whether the host device supports native 16-bit shader operations.
+pub fn set_host_native_16bit(on: bool) {
+    HOST_NATIVE_16BIT.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_native_16bit`] said the host device runs native 16-bit shader operations.
+pub fn host_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_16BIT.get() {
+        return on;
+    }
+    HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// Whether the 16-bit float `add`, `sub`, `subrev` and `mul` (and the packed `add` and `mul`)
+/// are computed as native SM 6.2 `half` operations: on a host that runs them natively
+/// ([`host_native_16bit`]), unless `LARP_NATIVE_F16=0` (`off`, `false`, `no`). The result is the
+/// console's: one rounding to nearest even of the exact result, denormal halves kept. The
+/// emulation (a conversion to f32 and back) is the same bits for finite results, because f32
+/// holds the exact sum or product of two halves with room for the double rounding to be harmless.
+pub(crate) fn native_f16() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow = *ALLOW.get_or_init(|| {
+        !std::env::var("LARP_NATIVE_F16").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    });
+    allow && host_native_16bit()
+}
+
 /// What [`Lower::nan_guard`] scrubs (`LARP_NAN_GUARD`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NanGuard {
@@ -6673,6 +6699,18 @@ enum NanGuard {
     /// `1`: compute stores scrub ±Inf -> 0 too. Draws black rectangles in the shadows of distant
     /// lamps (B580, found by A/B of this switch).
     All,
+}
+
+/// The DXIL shape of an image access `name` at byte `offset` of the console's 2D array
+/// dimension: a 2D array (7), or a cube array (9) where the program in hand samples one there
+/// (`by_hash::CUBE_ARRAYS`). The console has one dimension for both, and its code names a cube
+/// array's texel by the face coordinates and the face plus 8 times the slice.
+fn array_kind(name: &str, offset: usize) -> u32 {
+    if name == "image_sample_lz" && super::by_hash::current_lowering().cube_array_sample == Some(offset) {
+        9
+    } else {
+        7
+    }
 }
 
 fn nan_guard_for(asked: Option<&str>, intel: bool) -> NanGuard {
@@ -9673,6 +9711,62 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// A native 16-bit input element declared 32-bit instead, as the console reads it widened:
+    /// for a program that interpolates it (the host's own 16-bit interpolation is not the
+    /// console's arithmetic on the halves). Only before the element is read; one already read
+    /// as it was declared stays.
+    fn widen_input(&mut self, id: usize) -> Result<(), Why> {
+        let e = &mut self.s.inputs[id];
+        if !e.is_16bit() {
+            return Ok(());
+        }
+        if e.usage != 0 {
+            return Err("one input interpolated two ways");
+        }
+        e.widen_16bit();
+        Ok(())
+    }
+
+    /// The 16 bits of a flat input channel a native 16-bit element holds, as they are (zero
+    /// extended): no conversion to 32 bits and back. `None` for an element declared 32-bit.
+    fn eval_native_half_bits(&mut self, row: u8, ch: u8) -> Result<Option<V>, Why> {
+        let (id, col) = self
+            .find_input(row, ch)
+            .ok_or("an input the signature lacks")?;
+        if !self.s.inputs[id].is_16bit() {
+            return Ok(None);
+        }
+        let comp = {
+            let e = &mut self.s.inputs[id];
+            if e.interp != 1 && e.usage != 0 {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = 1;
+            e.usage |= 1 << col;
+            e.comp
+        };
+        let entry = self.s.entry;
+        let i16t = self.s.m.int(16);
+        let (ty, suffix) = if comp == 8 {
+            (self.s.m.half(), ".f16")
+        } else {
+            (i16t, ".i16")
+        };
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col),
+            self.s.m.undef(self.s.t.i32),
+        ];
+        let v = self.s.op(entry, &format!("loadInput{suffix}"), Attr::ReadNone, ty, 4, &args);
+        let raw16 = if comp == 8 {
+            self.s.m.cast(entry, Cast::Bitcast, v, i16t)
+        } else {
+            v
+        };
+        Ok(Some(self.s.m.cast(entry, Cast::ZExt, raw16, self.s.t.i32)))
+    }
+
     fn load_input(&mut self, id: usize, col: u8) -> Val {
         if self.s.inputs[id].half {
             // shortcut: 16-bit vertex inputs (the fetch routine's) are not
@@ -9682,24 +9776,20 @@ impl<'a> Lower<'a> {
         self.load_any_input(id, col)
     }
 
-    /// An input element's channel as declared (16-bit ones as 32-bit floats).
+    /// An input element's channel as declared (16-bit ones widened to 32-bit register form:
+    /// native 16-bit ones converted, the others already declared 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
-        let e = &mut self.s.inputs[id];
-        e.usage |= 1 << col;
-        let (int, bit) = (e.comp != 9, e.comp == 1);
-        let ty = if bit {
-            self.s.t.i1
-        } else if int {
-            self.s.t.i32
-        } else {
-            self.s.t.f32
+        let comp = {
+            let e = &mut self.s.inputs[id];
+            e.usage |= 1 << col;
+            e.comp
         };
-        let suffix = if bit {
-            ".i1"
-        } else if int {
-            ".i32"
-        } else {
-            ".f32"
+        let (ty, suffix) = match comp {
+            1 => (self.s.t.i1, ".i1"),
+            8 => (self.s.m.half(), ".f16"),
+            2 | 3 => (self.s.m.int(16), ".i16"),
+            9 => (self.s.t.f32, ".f32"),
+            _ => (self.s.t.i32, ".i32"),
         };
         let entry = self.s.entry;
         let args = [
@@ -9716,13 +9806,15 @@ impl<'a> Lower<'a> {
             4,
             &args,
         );
-        if bit {
-            let z = self.s.m.cast(entry, Cast::ZExt, v, self.s.t.i32);
-            Val::I32(z)
-        } else if int {
-            Val::I32(v)
-        } else {
-            Val::I32(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32))
+        match comp {
+            1 | 3 => Val::I32(self.s.m.cast(entry, Cast::ZExt, v, self.s.t.i32)),
+            2 => Val::I32(self.s.m.cast(entry, Cast::SExt, v, self.s.t.i32)),
+            8 => {
+                let f = self.s.m.cast(entry, Cast::FpExt, v, self.s.t.f32);
+                Val::I32(self.s.m.cast(entry, Cast::Bitcast, f, self.s.t.i32))
+            }
+            9 => Val::I32(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32)),
+            _ => Val::I32(v),
         }
     }
 
@@ -11006,6 +11098,9 @@ impl<'a> Lower<'a> {
         if rtz && host_float_bits() & 8 != 0 {
             return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
+        if super::mesh_f16_intrinsic_sram_enabled() {
+            return self.f16_bits_trunc(f, rtz);
+        }
         if !rtz && host_float_bits() & 16 != 0 {
             let c = self.cur;
             let half_ty = self.s.m.half();
@@ -11019,6 +11114,9 @@ impl<'a> Lower<'a> {
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);
+        }
+        if super::f16native::live() {
+            return self.f16_short_rtz(f);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -11079,6 +11177,74 @@ impl<'a> Lower<'a> {
             let up = self.s.m.bin(c, Bin::And, half, tie);
             self.s.m.bin(c, Bin::Add, q, up)
         };
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] as one native `fptrunc` (`W6-MESH-F16-INTRINSIC-SRAM`, a host with
+    /// native 16-bit operations): IEEE to nearest even. Toward zero, the nearest-even half is
+    /// stepped down one where its magnitude is above the operand's (a carry into the next
+    /// binade, or into infinity, steps back too: 0x7C00 - 1 is the largest half); an infinity
+    /// or a NaN is not above itself and stays.
+    fn f16_bits_trunc(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let (half_ty, i16_ty, i32_ty) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
+        let b16 = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+        self.s.flags |= flags::NATIVE_16BIT | flags::LOW_PRECISION;
+        let bits = self.s.m.cast(c, Cast::ZExt, b16, i32_ty);
+        if !rtz {
+            return bits;
+        }
+        let f32_ty = self.s.t.f32;
+        let back = self.s.m.cast(c, Cast::FpExt, h, f32_ty);
+        let abs_f = self.unary(6, f);
+        let abs_back = self.unary(6, back);
+        let over = self.s.m.cmp(c, pred::OGT, abs_back, abs_f);
+        let step = self.s.m.cast(c, Cast::ZExt, over, i32_ty);
+        self.s.m.bin(c, Bin::Sub, bits, step)
+    }
+
+    /// [`Self::f16_bits`] toward zero, as the emulation below gives it for every input but
+    /// with the halves below the smallest normal one (about twenty operations: a variable
+    /// shift of the mantissa) as one exact scaling and a truncation: `|x| + 24` in the
+    /// exponent field is `|x| * 2^24` exactly (an f32 zero or denormal gives a tiny positive
+    /// value, which truncates to 0 as the emulation's 0 does), `Round_z` and `fptoui` of that
+    /// is the half's mantissa. Only operations whose results D3D fixes exactly are used
+    /// (`emit/f16native.rs` checks the form on every f32 it can differ on).
+    fn f16_short_rtz(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let normal = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let inf = k(self, 0x7C00);
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let big = k(self, 0x7BFF);
+        let normal = self.s.m.select(c, over, big, normal);
+        let infinity = k(self, 0x7F80_0000);
+        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+        let normal = self.s.m.select(c, is_inf, inf, normal);
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = self.unary(29, scaled);
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
@@ -11571,14 +11737,18 @@ impl<'a> Lower<'a> {
             if let Some(asked) = asked {
                 let zero = self.s.m.f32(0);
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+                let sel = self.s.m.select(c, z, zero, m);
+                self.s.m.mark_legacy_mul_guard(sel);
+                return sel;
             }
         }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let sel = self.s.m.select(c, z, zero, m);
+        self.s.m.mark_legacy_mul_guard(sel);
+        sel
     }
 
     // ---- lane booleans ----
@@ -16197,7 +16367,10 @@ impl<'a> Lower<'a> {
             }
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let src = if offset & 0x8000 != 0 {
+            let short = if offset & 0x8000 != 0 { self.quad_perm_source(c, lane, offset & 0xFF) } else { None };
+            let src = if let Some(src) = short {
+                src
+            } else if offset & 0x8000 != 0 {
                 let (three, one) = (k(self, 3), k(self, 1));
                 let sel = self.s.m.bin(c, Bin::And, lane, three);
                 let sh = self.s.m.bin(c, Bin::Shl, sel, one);
@@ -17938,7 +18111,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -18233,7 +18406,7 @@ impl<'a> Lower<'a> {
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
-    // the nearest float ([`Self::norm_quotient_f32`]), not the host's quotient.
+    // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
     fn format_load(
         &mut self,
         h: V,
@@ -18294,10 +18467,11 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
-                    let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                     let q = if w <= 16 {
-                        self.norm_quotient_f32(f, w)
+                        let q = self.norm_quotient(field, w);
+                        self.as_float(q)
                     } else {
+                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
@@ -18309,10 +18483,19 @@ impl<'a> Lower<'a> {
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                     let q = if w <= 17 {
-                        self.norm_quotient_f32(f, w - 1)
+                        // The magnitude's quotient, signed (codes at and
+                        // below -top are -1.0 below).
+                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
+                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
+                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
+                        let m = self.s.m.select(c, neg, minus, s);
+                        let q = self.norm_quotient(m, w - 1);
+                        let sign = self.s.m.select(c, neg, sign, zero);
+                        let q = self.s.m.bin(c, Bin::Or, q, sign);
+                        self.as_float(q)
                     } else {
+                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
@@ -18365,22 +18548,144 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The f32 nearest to `fa / (2^w - 1)` for `w <= 16` and integer `|fa| < 2^w`,
-    /// using an exact-product split `FMad(fa, hi, fa * lo)` (no fast-math flags):
-    /// `hi` drops the low `w` mantissa bits of `1 / d`, so `fa * hi` has at most
-    /// `w + (24 - w) = 24` significand bits and is exact (0 rounding error),
-    /// yielding 0-bit error across all 131,068 codes of `w = 2..=16` on both
-    /// fused FMA and unfused mul+add hardware (`norm_quotient_tests`).
-    fn norm_quotient_f32(&mut self, fa: V, w: u32) -> V {
-        if w <= 1 {
-            return fa;
+    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
+    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
+    /// a normalized code. The host's division is not exact (the RX 6700 XT
+    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
+    /// and titles truncate `x * d` back to the code (a material index in a
+    /// vertex colour's alpha), which a quotient one ulp low turns into the
+    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    ///
+    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
+    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
+    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
+    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
+    /// its highest dropped bit is set, and the result is that integer (at
+    /// most 2^24, so its conversion is exact on any host) scaled by a power
+    /// of two; `Q` itself when it fits, the quotient's further bits then
+    /// lying below half an ulp. That holds for every code of every width but
+    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
+    /// which take [`Self::exact_norm`]. The host's conversion of a larger
+    /// integer is not relied on: WARP rounds those above 2^31 otherwise. Nor
+    /// is a sum of two float products (`a * hi + a * lo`): Intel's Windows
+    /// compiler merges them into the one inexact product.
+    fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if matches!(w, 11 | 12) {
+            return self.exact_norm(a, w);
         }
         let c = self.cur;
-        let (hi_bits, lo_bits) = norm_quotient_consts(w);
-        let hi = self.s.m.f32(hi_bits);
-        let lo = self.s.m.f32(lo_bits);
-        let corr = self.s.m.bin(c, Bin::Mul, fa, lo);
-        self.fmad(fa, hi, corr)
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, kv) = (k(self, 1), k(self, kk));
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        if r != 1 {
+            let (rv, dv) = (k(self, r), k(self, d));
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
+        }
+        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
+        // converts exactly (fewer than 25 bits); none when `q` fits.
+        let k8 = k(self, 8);
+        let top = self.s.m.bin(c, Bin::LShr, q, k8);
+        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
+        let top = self.as_int(top);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::LShr, top, k23);
+        let bias = k(self, 127 + 15);
+        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
+        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
+        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
+        let shift = self.s.m.select(c, fits, zero, shift);
+        // Rounded up when the highest dropped bit is set: `a / d` is never
+        // exact, so a dropped half is more than half, never a tie.
+        let up = self.s.m.bin(c, Bin::Shl, q, one);
+        let up = self.s.m.bin(c, Bin::LShr, up, shift);
+        let up = self.s.m.bin(c, Bin::And, up, one);
+        let m = self.s.m.bin(c, Bin::LShr, q, shift);
+        let m = self.s.m.bin(c, Bin::Add, m, up);
+        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
+        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
+        let b95 = k(self, 127 - 32);
+        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
+        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
+        let scale = self.as_float(scale);
+        let f = self.s.m.bin(c, Bin::Mul, f, scale);
+        self.as_int(f)
+    }
+
+    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
+    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
+    /// formats near 0), then rounded to 24 bits to nearest even with the
+    /// remainder as sticky bit, and assembled as float bits.
+    fn exact_norm(&mut self, a: V, w: u32) -> V {
+        let c = self.cur;
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
+        let kv = k(self, kk);
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        let mut rem = a;
+        if r != 1 {
+            let rv = k(self, r);
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
+            rem = self.s.m.bin(c, Bin::URem, t, dv);
+        }
+        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
+        // shift below is added.
+        let mut bias = k(self, 127 + 23 - 32);
+        if kk < 1 << 24 {
+            // Fewer than 25 bits for the smallest codes: 8 more.
+            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            let rest = self.s.m.bin(c, Bin::URem, t, dv);
+            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
+            let wide = self.s.m.bin(c, Bin::Or, wide, more);
+            let limit = k(self, 1 << 24);
+            let small = self.s.m.cmp(c, pred::IULT, q, limit);
+            q = self.s.m.select(c, small, wide, q);
+            rem = self.s.m.select(c, small, rest, rem);
+            let b40 = k(self, 127 + 23 - 40);
+            bias = self.s.m.select(c, small, b40, bias);
+        }
+        // Bits to drop: the bit length less 24, 1 to 8.
+        let mut shift = one;
+        for bit in 25..32 {
+            let at = k(self, 1 << bit);
+            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
+            let add = self.s.m.select(c, ge, one, zero);
+            shift = self.s.m.bin(c, Bin::Add, shift, add);
+        }
+        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
+        let below = self.s.m.bin(c, Bin::Sub, shift, one);
+        let half = self.s.m.bin(c, Bin::LShr, q, below);
+        let half = self.s.m.bin(c, Bin::And, half, one);
+        let low = self.s.m.bin(c, Bin::Shl, one, below);
+        let low = self.s.m.bin(c, Bin::Sub, low, one);
+        let low = self.s.m.bin(c, Bin::And, q, low);
+        let rest = self.s.m.bin(c, Bin::Or, low, rem);
+        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
+        let odd = self.s.m.bin(c, Bin::And, mant, one);
+        let tie = self.s.m.select(c, sticky, one, odd);
+        let up = self.s.m.bin(c, Bin::And, half, tie);
+        let mant = self.s.m.bin(c, Bin::Add, mant, up);
+        // Rounding up to 2^24 moves to the next exponent.
+        let k24 = k(self, 24);
+        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
+        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
+        let e = self.s.m.bin(c, Bin::Add, bias, shift);
+        let e = self.s.m.bin(c, Bin::Add, e, carry);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::Shl, e, k23);
+        let fraction = k(self, 0x7F_FFFF);
+        let m = self.s.m.bin(c, Bin::And, mant, fraction);
+        let bits = self.s.m.bin(c, Bin::Or, e, m);
+        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
+        self.s.m.select(c, is_zero, zero, bits)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -20002,6 +20307,7 @@ impl<'a> Lower<'a> {
             } => {
                 let n = u32::from(ctrl & 15);
                 let (src, inside) = match ctrl {
+                    0..=0xFF if let Some(src) = self.quad_perm_source(c, lane, u32::from(ctrl)) => (src, None),
                     0..=0xFF => {
                         let (three, one, not3) = (k(self, 3), k(self, 1), k(self, !3));
                         let p = self.s.m.bin(c, Bin::And, lane, three);
@@ -21309,6 +21615,42 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// An f16 source as a native SM 6.2 `half`, with its abs/neg modifiers on the sign bit.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = self.half_src(inst, k)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, m);
+        }
+        Ok(self.native_half(h))
+    }
+
+    /// The low 16 bits of `bits` as a `half`.
+    fn native_half(&mut self, bits: V) -> V {
+        let c = self.cur;
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+        self.s.flags |= flags::NATIVE_16BIT | flags::LOW_PRECISION;
+        self.s.m.cast(c, Cast::Bitcast, bits, half)
+    }
+
+    /// A `half` as an i32 holding its bits in the low 16.
+    fn half_bits_of(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.flags |= flags::NATIVE_16BIT | flags::LOW_PRECISION;
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -21454,6 +21796,24 @@ impl<'a> Lower<'a> {
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+            && v.omod == 0
+            && !v.clamp
+            && self.float_mode.round16 != Some(3)
+            && super::native_f16()
+        {
+            // Native SM 6.2 `half`: the console's one rounding of the exact result to nearest
+            // even, with denormal halves kept, and no conversion either way.
+            let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+            let r = match name {
+                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                _ => self.s.m.bin(c, Bin::Mul, a, b),
+            };
+            let h = self.half_bits_of(r);
+            return self.write_half(inst, h, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -21748,7 +22108,31 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        // Native SM 6.2 `half` add and mul, as in [`Self::valu16_op`].
+        let native_pk = matches!(op, "add_f16" | "mul_f16")
+            && !v.clamp
+            && self.float_mode.round16 != Some(3)
+            && super::native_f16();
         for high in [false, true] {
+            if native_pk {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let mut h = self.packed_src(inst, k, high, true)?;
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let m = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, m);
+                    }
+                    xs.push(self.native_half(h));
+                }
+                let r = if op == "add_f16" {
+                    self.s.m.bin(c, Bin::Add, xs[0], xs[1])
+                } else {
+                    self.s.m.bin(c, Bin::Mul, xs[0], xs[1])
+                };
+                halves.push(self.half_bits_of(r));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
@@ -22612,13 +22996,15 @@ impl<'a> Lower<'a> {
             Some((pack2, packs)) => {
                 // 16-bit values: one in the low half of each dword, or two
                 // per dword (`packed_half`); the host's are 32-bit floats.
-                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
-                    let src = if pack2 {
+                let half_src = |l: &Self, h: u8| -> Option<(u8, u8)> {
+                    if pack2 {
                         packed_half(&l.s.inputs, &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
-                    };
-                    match src {
+                    }
+                };
+                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
+                    match half_src(l, h) {
                         Some((row, ch)) => total(l, row, ch).map(Some),
                         None => Ok(None),
                     }
@@ -22634,10 +23020,22 @@ impl<'a> Lower<'a> {
                     // omod, then clamp, before the one rounding to 16 bits (as
                     // `valu16_op` does); op_sel[3] picks the destination half and
                     // the other half is kept.
-                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
+                    // A flat native 16-bit input is the bits of the half, kept as they are.
+                    if matches!(eval, Eval::Mode(1)) && add.is_none() && v.omod == 0 && !v.clamp {
+                        let src = half_src(self, h).ok_or("a packed input half no element holds")?;
+                        if let Some(lo) = self.eval_native_half_bits(src.0, src.1)? {
+                            if v.opsel >> 3 & 1 == 0 {
+                                let lo = self.low_half(inst, reg, lo);
+                                self.write(inst, Reg::V(reg), lo, None);
+                                return Ok(());
+                            }
+                            return self.write_half(inst, lo, None);
+                        }
+                    }
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if v.omod != 0 {
                         let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
                         let k = self.s.m.f32(factor.to_bits());
@@ -22659,14 +23057,20 @@ impl<'a> Lower<'a> {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
                     let z = self.s.m.i32(0);
-                    let lo = match half(self, h)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
+                    let half_bits = |l: &mut Self, h: u8| -> Result<V, Why> {
+                        let Some((row, ch)) = half_src(l, h) else {
+                            return Ok(z);
+                        };
+                        if add.is_none()
+                            && let Some(bits) = l.eval_native_half_bits(row, ch)?
+                        {
+                            return Ok(bits);
+                        }
+                        let f = total(l, row, ch)?;
+                        Ok(to_f16(l, f))
                     };
-                    let hi = match half(self, h + 1)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
-                    };
+                    let lo = half_bits(self, h)?;
+                    let hi = half_bits(self, h + 1)?;
                     let k16 = self.s.m.i32(16);
                     let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
                     self.s.m.bin(c, Bin::Or, lo, hi)
@@ -22833,8 +23237,9 @@ impl<'a> Lower<'a> {
     /// V - b1 D1 - b2 D2. A triangle with no area (the system has no
     /// solution) reads D1 = D2 = 0.
     fn emulated_weights(&mut self, id: usize, col: u8, p0: bool, i: Option<V>, j: Option<V>) -> Result<V, Why> {
+        self.widen_input(id)?;
         let e = &mut self.s.inputs[id];
-        if e.comp != 9 {
+        if !matches!(e.comp, 8 | 9) {
             return Err("a vertex's own integer value (the host has no barycentrics)");
         }
         if e.usage == 0 {
@@ -22919,13 +23324,18 @@ impl<'a> Lower<'a> {
         if !bary_approx() && matches!(eval, Eval::Weights { .. }) {
             return Err("a vertex's own value (the host has no barycentrics)");
         }
+        if !matches!(eval, Eval::Mode(1) | Eval::Weights { p0: false, .. }) {
+            // Interpolating a native 16-bit element is the host's own arithmetic; the console's
+            // is on the halves widened to 32 bits.
+            self.widen_input(id)?;
+        }
         let e = &mut self.s.inputs[id];
         let wanted = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { p0: false, .. } => return Ok(self.s.m.i32(0)),
             // Perspective, at the pixel's centre: the console's usual mode
             // (an integer element only constant, P0).
-            Eval::Weights { p0: true, .. } if e.comp == 9 => 2,
+            Eval::Weights { p0: true, .. } if matches!(e.comp, 8 | 9) => 2,
             Eval::Weights { p0: true, .. } => 1,
         };
         if e.usage == 0 {
@@ -22949,6 +23359,9 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
+        if mode != 1 {
+            self.widen_input(id)?;
+        }
         let e = &mut self.s.inputs[id];
         if e.interp != mode && e.usage != 0 {
             return Err("one input interpolated two ways");
@@ -22993,13 +23406,15 @@ impl<'a> Lower<'a> {
                     let row = self
                         .emulated_row()
                         .ok_or("no input row left for an emulated corner")?;
-                    let copy = SigElement {
+                    let mut copy = SigElement {
                         name,
                         interp: 1,
                         row: Some(row),
                         usage: 0,
                         ..self.s.inputs[id].clone()
                     };
+                    // The geometry stage fills the copy with 32-bit values.
+                    copy.widen_16bit();
                     self.s.inputs.push(copy);
                     self.s.inputs.len() - 1
                 }
@@ -23017,11 +23432,12 @@ impl<'a> Lower<'a> {
         }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
-        let int = e.comp != 9;
-        let (ty, suffix) = if int {
-            (self.s.t.i32, ".i32")
-        } else {
-            (self.s.t.f32, ".f32")
+        let comp = e.comp;
+        let (ty, suffix) = match comp {
+            8 => (self.s.m.half(), ".f16"),
+            2 | 3 => (self.s.m.int(16), ".i16"),
+            9 => (self.s.t.f32, ".f32"),
+            _ => (self.s.t.i32, ".i32"),
         };
         self.s.flags |= flags::BARYCENTRICS;
         let entry = self.s.entry;
@@ -23039,10 +23455,19 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        Ok(if int {
-            self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
-        } else {
-            v
+        let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+        Ok(match comp {
+            9 => v,
+            8 => self.s.m.cast(entry, Cast::FpExt, v, f32t),
+            3 => {
+                let w = self.s.m.cast(entry, Cast::ZExt, v, i32t);
+                self.s.m.cast(entry, Cast::Bitcast, w, f32t)
+            }
+            2 => {
+                let w = self.s.m.cast(entry, Cast::SExt, v, i32t);
+                self.s.m.cast(entry, Cast::Bitcast, w, f32t)
+            }
+            _ => self.s.m.cast(entry, Cast::Bitcast, v, f32t),
         })
     }
 
@@ -23098,7 +23523,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -23137,6 +23562,8 @@ impl<'a> Lower<'a> {
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -23394,7 +23821,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -23414,7 +23841,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -23435,9 +23862,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -23491,7 +23921,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -23553,7 +23983,7 @@ impl<'a> Lower<'a> {
             if op == 62
                 && super::by_hash::current_lowering().rounded_points
                 && !*unorm
-                && kind != 5
+                && !cube
                 && let Source::Constant(w) = ss
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
@@ -23651,7 +24081,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -23690,7 +24120,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -24037,9 +24467,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: the slice too, as the host's sampler takes it.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -24053,14 +24483,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -24068,7 +24505,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -24923,24 +25361,38 @@ impl<'a> Lower<'a> {
         };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
+            let native_16bit = elements(self, primitive)[id].is_16bit();
             if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
                 if high {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
+                if !native_16bit {
+                    // An f16 half, declared a 32-bit float on the host.
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
             }
+            let c = self.cur;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (kind, comp) = (el.kind, el.comp);
             let target = !mesh && self.s.pixel && kind == 16 && comp == 9;
             let (suffix, x) = match comp {
+                8 => {
+                    let i16t = self.s.m.int(16);
+                    let f16t = self.s.m.half();
+                    let low16 = self.s.m.cast(c, Cast::Trunc, x, i16t);
+                    (".f16", self.s.m.cast(c, Cast::Bitcast, low16, f16t))
+                }
+                2 | 3 => {
+                    let i16t = self.s.m.int(16);
+                    (".i16", self.s.m.cast(c, Cast::Trunc, x, i16t))
+                }
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -25344,6 +25796,10 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         let limit = self.iteration_limit();
         let over = self.s.m.cmp(c, p, next, limit);
+        if !super::loop_report() {
+            // `strip_bounded_loop_guards` may remove this compare where the loop is provably bounded.
+            self.s.m.mark_loop_limit_guard(over);
+        }
         (over, next)
     }
 
@@ -26920,7 +27376,8 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
-        emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+        // The cone gates of `opt/guarded.rs` would add binary operations of their own.
+        crate::emit::with_wave_fast_skip(false, || emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body))
     }
 
     const fn hwreg(id: u32, offset: u32, width: u32) -> u32 {
@@ -27384,8 +27841,11 @@ pub(in crate::emit) mod int_image_load_tests {
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
         // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        // The D2 range pass (`bitcode::d2`) proves the masked lane is below 32 and
+        // folds that count to 0 with its `and`, which is the same number.
         let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        let masked = usize::from(!crate::emit::shader_d2());
+        assert_eq!(wave32, wave64 + masked, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
@@ -28625,55 +29085,6 @@ mod nan_guard_tests {
     }
 }
 
-#[cfg(test)]
-mod norm_quotient_tests {
-    use super::norm_quotient_consts;
-
-    /// Exhaustive 0-bit-error check of `norm_quotient_consts` for ALL 131,068 codes
-    /// across `w = 2..=16`, under BOTH fused FMA and unfused mul+add, plus SNORM symmetry.
-    #[test]
-    fn norm_quotient_exact_product_split_is_bit_exact_for_all_widths_2_to_16() {
-        let mut checked = 0usize;
-        for w in 2..=16u32 {
-            let d = (1u64 << w) - 1;
-            let (hi_bits, lo_bits) = norm_quotient_consts(w);
-            let hi = f32::from_bits(hi_bits);
-            let lo = f32::from_bits(lo_bits);
-            for a in 0..=d {
-                let fa = a as f32;
-                let exact = ((a as f64) / (d as f64)) as f32;
-                // Fused FMA (`v_fma_f32`)
-                let fused = fa.mul_add(hi, fa * lo);
-                // Unfused mul+add (`v_mad_f32` / WARP)
-                let unfused = (fa * hi) + (fa * lo);
-                assert_eq!(
-                    fused.to_bits(),
-                    exact.to_bits(),
-                    "w={w} a={a} fused mismatch: got {:#010x}, want {:#010x}",
-                    fused.to_bits(),
-                    exact.to_bits()
-                );
-                assert_eq!(
-                    unfused.to_bits(),
-                    exact.to_bits(),
-                    "w={w} a={a} unfused mismatch: got {:#010x}, want {:#010x}",
-                    unfused.to_bits(),
-                    exact.to_bits()
-                );
-                // Negative SNORM symmetry (`-a / d == -(a / d)`)
-                if a > 0 {
-                    let nfa = -(a as f32);
-                    let nexact = -exact;
-                    assert_eq!(nfa.mul_add(hi, nfa * lo).to_bits(), nexact.to_bits());
-                    assert_eq!(((nfa * hi) + (nfa * lo)).to_bits(), nexact.to_bits());
-                }
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 131_068);
-    }
-}
-
 /// Golden check of the SCC that `s_add_i32` and `s_sub_i32` emit: with
 /// constant operands, the cleaned-up module of a program that picks 1 or 0
 /// by that SCC and stores it lists exactly as the one that stores the
@@ -28956,6 +29367,25 @@ mod cube_least_level_tests {
                 "ignored clamp, wave64={wave64}"
             );
         }
+    }
+
+    /// The sample at the offset a far lamp's entry names reads a cube array, and no other does.
+    /// (Validated where the validator is found: a slice left out or a wrong shape fails there.)
+    #[test]
+    fn a_named_sample_reads_a_cube_array() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        const SAMPLE_LZ_ARRAY: [u32; 2] = [0xF09C_0128, 0x0082_0409]; // v4, v[9:11]
+        const AT: usize = 100; // its byte offset in `sample_dxil`'s code
+        let with = |at| {
+            let _rule = enter_lowering(Lowering { cube_array_sample: at, ..Lowering::default() });
+            sample_dxil(SAMPLE_LZ_ARRAY, 13, false)
+        };
+        let plain = with(None);
+        assert!(with(Some(AT)) != plain, "the named sample is still a 2D array's");
+        assert!(with(Some(AT + 8)) == plain, "a sample the entry does not name changed");
+        let _rule = enter_lowering(Lowering { cube_array_sample: Some(AT), ..Lowering::default() });
+        assert_eq!(super::array_kind("image_sample_lz", AT), 9);
+        assert_eq!(super::array_kind("image_load", AT), 7);
     }
 
     #[test]

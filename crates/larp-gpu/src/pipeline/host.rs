@@ -28,6 +28,10 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    /// The stream's own `DepthBias`, before [`Self::scale_bias`] scales it.
+    title_bias: i32,
+    /// The depth format is the console's 16-bit depth with stencil.
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -83,6 +87,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -105,6 +111,29 @@ impl Default for GraphicsState {
                 Quality: 0,
             },
         }
+    }
+}
+
+/// The console's 16-bit depth with stencil, hosted as `D24_UNORM_S8_UINT`.
+const D16_S8: u32 = 118;
+
+/// A constant depth bias counts steps of the depth format's least significant
+/// bit, so one 16-bit step is 256 steps of the 24-bit host depth.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+/// `LARP_D16_BIAS` (on unless `0`): scale 16-bit depth bias to the 24-bit host depth.
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_D16_BIAS").unwrap_or(true))
+}
+
+impl GraphicsState {
+    /// The rasterizer and the depth format may come in either order in a stream.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias =
+            if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
     }
 }
 
@@ -239,7 +268,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -302,6 +335,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -2542,6 +2577,16 @@ mod replacement_fallback_tests {
 
     #[test]
     fn refused_replacement_falls_back_to_translated_stage_on_healthy_device() {
+        refused_replacement_falls_back(false);
+    }
+
+    #[test]
+    fn refused_replacement_falls_back_to_translated_stage_with_shared_root_layouts() {
+        refused_replacement_falls_back(true);
+    }
+
+    /// `shared`: whether pipelines take the shared root layouts, as on an Intel adapter.
+    fn refused_replacement_falls_back(shared: bool) {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
@@ -2549,6 +2594,7 @@ mod replacement_fallback_tests {
             return;
         }
         let device = device.expect("device");
+        let was = TEST_SHARES_ROOT_LAYOUTS.replace(Some(shared));
         let vs_code = crate::host::compile(
             "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
              Out main(uint id : SV_VertexID) {
@@ -2607,8 +2653,13 @@ mod replacement_fallback_tests {
 
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
-        // Off an Intel adapter the pipeline's root signature is cut to its own views.
-        assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
+        // The root constants are those of the fallback, which has user data, not of the replacement, which has none. A
+        // root signature cut to the pipeline's own views has them first.
+        let (parameter, size) = fallback_pso.stages[1].user_data.expect("the fallback's user data");
+        assert_eq!(size, 4);
+        if !shared {
+            assert_eq!(parameter, 0);
+        }
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
         assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
@@ -2672,6 +2723,7 @@ mod replacement_fallback_tests {
             false,
         );
         assert!(refused.is_none());
+        TEST_SHARES_ROOT_LAYOUTS.set(was);
         assert!(unreplaced_ps.unreplaced.get().is_none(), "unreplaced mismatch must not attempt a fallback translation");
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(true, false));

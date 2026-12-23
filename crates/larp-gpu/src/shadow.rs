@@ -4728,7 +4728,7 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// Result of resolving a title buffer `[base, base + len)` to host `ID3D12Resource`(s)
 /// for an Enhanced `D3D12_BUFFER_BARRIER` without allocating any new copies.
 pub(crate) enum BarrierTarget {
-    Resources { resources: Vec<ID3D12Resource>, fed: bool },
+    Resources(Vec<ID3D12Resource>),
     Pieces,
     NoEntry,
     NoShadow,
@@ -4802,7 +4802,7 @@ pub(crate) fn resolve_barrier_buffer(base: u64, len: u64, allow_fed: bool) -> Ba
             }
         }
     }
-    BarrierTarget::Resources { resources: target.barrier_resources(), fed: target.fed }
+    BarrierTarget::Resources(target.barrier_resources())
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

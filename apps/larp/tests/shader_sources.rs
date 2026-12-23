@@ -93,6 +93,15 @@ fn replacement_sources_do_not_use_noinline() {
     }
 }
 
+/// Pinned to 32 lanes, the driver of an Intel Arc A750 spills the light atlas program: 2.4 times the
+/// code, and hundreds of MiB of the card kept as scratch memory. Its meetings work at any width.
+#[test]
+fn the_light_atlas_program_declares_no_wave_size() {
+    let source = normalized(include_str!("../../../shaders/replace/2561af9577c47289.compute.hlsl"));
+    assert!(source.contains("[numthreads(64, 1, 1)] void main("));
+    assert!(!source.contains("[WaveSize("));
+}
+
 const SHADOWS: [(&str, &str, &str); 3] = [
     (
         "1250dc0656b3c091",

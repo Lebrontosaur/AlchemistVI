@@ -1210,6 +1210,79 @@ impl Late {
     }
 }
 
+/// Upload bytes a worker reserved in [`Queue::bytes`] until its read is
+/// published as [`Bytes::Read`] (which then counts them) or is cancelled. The
+/// reservation is owned here, outside the read, so a read that is released,
+/// ends without its upload or panics refunds it on every path: dropping
+/// the charge refunds it. Adapted from vodka 0.9's `UploadCharge`.
+struct UploadCharge {
+    bytes: u64,
+    /// The [`Queue::epoch`] it was reserved in: a drain that took the queue
+    /// since took the bytes with it ([`Queue::unreserve`]).
+    epoch: u64,
+    held: bool,
+}
+
+impl UploadCharge {
+    fn new(bytes: u64, epoch: u64) -> Self {
+        Self { bytes, epoch, held: bytes != 0 }
+    }
+
+    /// The published read counts the bytes from here on: nothing to refund.
+    fn transfer(&mut self) {
+        self.held = false;
+    }
+
+    /// Refunds once to `q`, if the epoch is the queue's.
+    fn refund_to(&mut self, q: &mut Queue) {
+        if std::mem::take(&mut self.held) {
+            q.unreserve(self.epoch, self.bytes);
+        }
+    }
+
+    fn refund(&mut self) {
+        if self.held {
+            // Never under a late's state lock: QUEUE is taken before it.
+            with_queue(|q| self.refund_to(q));
+        }
+    }
+}
+
+impl Drop for UploadCharge {
+    fn drop(&mut self) {
+        self.refund();
+    }
+}
+
+/// A read that unwinds before it settles leaves its upload to the drain: the
+/// state goes back to [`Bytes::Waiting`] (a drain waits for `Reading`, so it
+/// would wait for ever) and the waiting drain wakes.
+struct ReadingGuard<'a> {
+    state: &'a Mutex<Bytes>,
+    settled: &'a std::sync::Condvar,
+    armed: bool,
+}
+
+impl ReadingGuard<'_> {
+    /// The read settled the state itself.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, Bytes::Reading) {
+                *state = Bytes::Waiting;
+            }
+            drop(state);
+            self.settled.notify_all();
+        }
+    }
+}
+
 fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Option<u64> {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
@@ -1311,6 +1384,11 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
+    // From here the reservation is the charge's, and the read's state the
+    // guard's, however the read ends (declared in this order: the guard
+    // drops first, then the charge refunds, neither under the other's lock).
+    let mut charge = UploadCharge::new(if by_drain { 0 } else { f.total }, epoch);
+    let mut reading = ReadingGuard { state: &late.state, settled: &late.settled, armed: true };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
@@ -1318,18 +1396,22 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle_reading(
+    let kept = settle_reading(
         &late.state,
         &late.settled,
         Bytes::Read(detiled.then_some((buffer, offset)), counted),
         f.total,
         by_drain,
-        |n| with_queue(|q| q.unreserve(epoch, n)),
-    ) {
+        |_| charge.refund(),
+    );
+    reading.disarm();
+    if !kept {
         // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
         return;
     }
+    // Published: the event's `Read` counts the bytes until its release.
+    charge.transfer();
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
@@ -5624,7 +5706,71 @@ mod filled_tests {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use super::{BOUND, Bytes, Queue, drop_for_release, settle_reading};
+    use super::{BOUND, Bytes, Queue, ReadingGuard, UploadCharge, drop_for_release, settle_reading};
+
+    /// A charge refunds exactly once, only in the epoch it was made in, and
+    /// not at all once the published read counts the bytes.
+    #[test]
+    fn an_upload_charge_refunds_once_in_its_own_epoch_unless_transferred() {
+        let (unrelated, total) = (4096u64, 16384u64);
+        let mut q = Queue { bytes: unrelated + total, ..Queue::default() };
+        let mut charge = UploadCharge::new(total, q.epoch);
+        charge.refund_to(&mut q);
+        assert_eq!(q.bytes, unrelated);
+        charge.refund_to(&mut q);
+        assert_eq!(q.bytes, unrelated);
+
+        // A drain took the queue meanwhile: the bytes went with it.
+        q.bytes += total;
+        let mut stale = UploadCharge::new(total, q.epoch);
+        q.taken();
+        q.bytes += unrelated;
+        stale.refund_to(&mut q);
+        assert_eq!(q.bytes, unrelated);
+
+        // A transferred charge belongs to the published read.
+        q.bytes += total;
+        let mut kept = UploadCharge::new(total, q.epoch);
+        kept.transfer();
+        kept.refund_to(&mut q);
+        assert_eq!(q.bytes, unrelated + total);
+
+        // A drain's read reserves nothing and has nothing to refund.
+        let mut drain = UploadCharge::new(0, q.epoch);
+        drain.refund_to(&mut q);
+        assert_eq!(q.bytes, unrelated + total);
+    }
+
+    /// A read that unwinds hands its upload back to the drain.
+    #[test]
+    fn a_panicking_read_returns_to_waiting_and_a_settled_one_is_left_alone() {
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reading = ReadingGuard { state: &state, settled: &settled, armed: true };
+            panic!("failure while detiling");
+        }));
+        assert!(unwound.is_err());
+        assert!(matches!(*state.lock().unwrap(), Bytes::Waiting));
+
+        // Released while read, then the read ends in a panic: stays dropped.
+        *state.lock().unwrap() = Bytes::Reading;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reading = ReadingGuard { state: &state, settled: &settled, armed: true };
+            assert_eq!(drop_for_release(&state, &settled), Some(0));
+            panic!("failure after the release");
+        }));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+
+        // A read that settled disarmed its guard.
+        *state.lock().unwrap() = Bytes::Reading;
+        {
+            let mut reading = ReadingGuard { state: &state, settled: &settled, armed: true };
+            assert!(settle_reading(&state, &settled, Bytes::Read(None, 0), 0, false, |_| {}));
+            reading.disarm();
+        }
+        assert!(matches!(*state.lock().unwrap(), Bytes::Read(None, 0)));
+    }
 
     /// A read released after it reserved, across a drain and a new
     /// reservation (`release -> drain -> reserve -> settle_reading`): its

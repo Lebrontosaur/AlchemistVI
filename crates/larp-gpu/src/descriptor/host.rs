@@ -2000,7 +2000,8 @@ impl HostHeap {
         }
     }
 
-    /// Slot `index` now views `resource`. A slot that held it already is
+    /// Slot `index` now views `resource` (the slice `lease` names, in a
+    /// shared slab). A slot that held it already is
     /// left as it is: the views made at a bind are nearly all of one buffer
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
@@ -3194,7 +3195,7 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// land past the view. Dropped on the host (and read back as zeros), their
 /// blocks were never rebuilt and kept the fog and clouds of two frames before:
 /// squares in the sky while the camera turns.
-const VIEW_SLACK: u64 = 4096;
+pub(crate) const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
 fn with_slack(count: u32, element: u64) -> u32 {

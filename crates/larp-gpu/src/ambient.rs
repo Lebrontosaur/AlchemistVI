@@ -291,6 +291,42 @@ pub(crate) fn fill_asked() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_AMBIENT_SPECULAR_FILL")) && specular().is_some()
 }
 
+/// `LARP_AMBIENT_DEDUP`: deduplicate `place`+`gather` within a frame when the
+/// radiance epoch, depth resource, and depth dimensions match (default on).
+fn gather_dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_AMBIENT_DEDUP")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+static RADIANCE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_GATHER: Mutex<Option<(u64, u64, usize, [u32; 2])>> = Mutex::new(None);
+
+fn should_run_gather(
+    last: &mut Option<(u64, u64, usize, [u32; 2])>,
+    enabled: bool,
+    key: (u64, u64, usize, [u32; 2]),
+) -> bool {
+    if !enabled || key.2 == 0 {
+        return true;
+    }
+    if *last == Some(key) {
+        false
+    } else {
+        *last = Some(key);
+        true
+    }
+}
+
 fn aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_AMBIENT_ASIDE"))
@@ -366,15 +402,25 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 g_mean[256];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(256, 1, 1)]
+void mean(uint tid : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    for (uint i = tid; i < CELLS; i += 256) sum += cells[i].rgb;
+    g_mean[tid] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) g_mean[tid] += g_mean[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0) {
+        float4 was = cells[CELLS];
+        float3 now = g_mean[0] / CELLS;
+        float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    }
 }
 #endif
 
@@ -389,37 +435,52 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 g_pos[64];
+groupshared float3 g_rad[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    if (cells[CELLS].a == 0.0) return;
+[numthreads(16, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    bool ready = cells[CELLS].a != 0.0;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    uint2 q = min(at.xy, uint2(PX - 1, PY - 1));
+    float3 p = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        if (ready && tid < 64) {
+            g_pos[tid] = cells[CELLS + 1 + base + tid];
+            g_rad[tid] = cells[base + tid].rgb;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (ready) {
+            for (uint i = 0; i < 64; i++) {
+                float4 c = g_pos[i];
+                float3 L = g_rad[i];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
-    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
+    if (ready && at.x < PX && at.y < PY) {
+        whole = max(whole, 1e-6);
+        light /= whole;
+        toward /= whole;
+        uint at0 = (at.y * PX + at.x) * 3;
+        points[at0] = float4(red / whole - light.r * toward, light.r);
+        points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+        points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+        if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
+    }
 }
 #endif
 
@@ -780,12 +841,41 @@ fn uav_barrier(list: &HostList, finish: bool) {
     unsafe { list.list7.Barrier(&[group]) };
 }
 
+/// Scoped Enhanced Buffer Barrier ordering compute UAV writes -> subsequent compute UAV reads/writes
+/// on one of the stand-in's own committed buffers (`cells` or `points`).
+fn buffer_barrier(list: &HostList, resource: &ID3D12Resource) {
+    let mut barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    };
+    list.flush_barriers();
+    list.noted_barrier();
+    // SAFETY: `list.list7` is open, `barrier` lives through the call, `resource` is kept alive by `list.keep`,
+    // and `ManuallyDrop::drop` releases the temporary clone immediately after the barrier is recorded.
+    unsafe {
+        list.list7.Barrier(&[group]);
+        std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+    }
+}
+
 pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
     pub(crate) depth_size: [u32; 2],
+    /// Title depth resource address used to deduplicate `place`+`gather` within a frame (0 = never skip).
+    pub(crate) depth_res: usize,
     /// When true (water reflection layer), force `sky = 0.0` so stale frozen RT reflection pixels
     /// are completely overwritten with live dynamic reflections.
     pub(crate) overwrite: bool,
@@ -983,8 +1073,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1, false);
-                run(&pass.mean, 1, 1, 1, true);
+                l.SetPipelineState(&pass.keep);
+                l.Dispatch(8, 9, 1);
+                buffer_barrier(list, &pass.cells);
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+                uav_barrier(list, true);
+                RADIANCE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
             }
             Role::Air | Role::Alpha => run(
                 &pass.air,
@@ -995,14 +1090,46 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             ),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1, false);
-                    run(&pass.gather, 20, 45, 1, false);
+                    let key = (
+                        crate::queue::presented(),
+                        RADIANCE_EPOCH.load(AtomicOrdering::Relaxed),
+                        views.depth_res,
+                        views.depth_size,
+                    );
+                    let run_gather = {
+                        let mut last = LAST_GATHER.lock().unwrap_or_else(|e| e.into_inner());
+                        should_run_gather(&mut last, gather_dedup_on(), key)
+                    };
+                    if run_gather {
+                        l.SetPipelineState(&pass.place);
+                        l.Dispatch(8, 9, 1);
+                        buffer_barrier(list, &pass.cells);
+                        l.SetPipelineState(&pass.gather);
+                        l.Dispatch(10, 12, 1);
+                        buffer_barrier(list, &pass.points);
+                    }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, true);
             }
             Role::Miss => {
-                run(&pass.place, 8, 9, 1, false);
-                run(&pass.gather, 20, 45, 1, false);
+                let key = (
+                    crate::queue::presented(),
+                    RADIANCE_EPOCH.load(AtomicOrdering::Relaxed),
+                    views.depth_res,
+                    views.depth_size,
+                );
+                let run_gather = {
+                    let mut last = LAST_GATHER.lock().unwrap_or_else(|e| e.into_inner());
+                    should_run_gather(&mut last, gather_dedup_on(), key)
+                };
+                if run_gather {
+                    l.SetPipelineState(&pass.place);
+                    l.Dispatch(8, 9, 1);
+                    buffer_barrier(list, &pass.cells);
+                    l.SetPipelineState(&pass.gather);
+                    l.Dispatch(10, 12, 1);
+                    buffer_barrier(list, &pass.points);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, true);
             }
         }
@@ -1094,5 +1221,32 @@ mod tests {
         assert!(runs_with_refl(Role::Radiance, true, false, true, false, false, true));
         assert!(!runs_with_refl(Role::Resolve, true, false, true, false, false, true));
         assert!(!runs_with_refl(Role::Air, true, false, true, false, false, true));
+    }
+
+    #[test]
+    fn gather_dedup_skips_same_frame_and_runs_on_new_depth_or_epoch() {
+        let mut last = None;
+        let k1 = (10, 1, 0x1000, [960, 544]);
+        assert!(should_run_gather(&mut last, true, k1));
+        assert!(!should_run_gather(&mut last, true, k1));
+        // New depth resource runs again.
+        let k2 = (10, 1, 0x2000, [960, 544]);
+        assert!(should_run_gather(&mut last, true, k2));
+        // New radiance epoch runs again.
+        let k3 = (10, 2, 0x2000, [960, 544]);
+        assert!(should_run_gather(&mut last, true, k3));
+        // New frame runs again.
+        let k4 = (11, 2, 0x2000, [960, 544]);
+        assert!(should_run_gather(&mut last, true, k4));
+        // New depth dimensions run again.
+        let k5 = (11, 2, 0x2000, [1920, 1080]);
+        assert!(should_run_gather(&mut last, true, k5));
+        // Unknown depth resource (0) never skips.
+        let k0 = (11, 2, 0, [960, 544]);
+        assert!(should_run_gather(&mut last, true, k0));
+        assert!(should_run_gather(&mut last, true, k0));
+        // Disabled dedup never skips.
+        assert!(should_run_gather(&mut last, false, k5));
+        assert!(should_run_gather(&mut last, false, k5));
     }
 }

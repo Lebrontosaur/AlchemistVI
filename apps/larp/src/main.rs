@@ -25,6 +25,8 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod batch_contexts;
+mod bench;
 mod census;
 mod copyback;
 mod fgtools;
@@ -41,7 +43,9 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod prebuild;
+mod rain;
 mod recommend;
+mod record_room;
 mod run;
 mod safe_mode;
 mod shader;

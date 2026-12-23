@@ -6,11 +6,16 @@ cd /d "%ROOT%"
 
 set "MODE=litert"
 set "PROFILE=0"
+set "GPU_MAP=0"
 set "DRED=0"
 set "NO_FG=0"
 rem XeSS frame generation: 2x (one generated frame per real one), 3x or 4x (XeSS 3
 rem multi-frame; this build's XeSS-FG makes at most 3). Intel asks for 40+ real FPS.
-set "FG=2x"
+rem Default 4x since 22 Dec: the user prefers it, and it cost no more real FPS than 2x (handoff doc 19).
+set "FG=4x"
+rem FG_CUT 0..1 = how readily XeSS-FG skips its generated frame when the picture changes a lot
+rem (Intel's default 0.7). Higher = fewer black gaps in fast camera turns, but choppier (--fg-cut).
+set "FG_CUT=0.95"
 set "SKIP_HOLD=0"
 rem CARD_BUDGET=16384 (above the card) = Windows' own VRAM budget (~6945 MB on this
 rem A750): larp takes the lower of the two. Passing it also overrides the in-game
@@ -19,13 +24,23 @@ rem under real use, which pushed textures into PC RAM for good and kept the
 rem texture cache in permanent panic (every check over target): the pop-in.
 set "CARD_BUDGET=16384"
 set "STREAM_BUDGET=2700"
+rem STREAM_RATE 1 = under 30 fps textures sharpen faster, up to 4 times the game's rate a frame (--stream-rate 0 = off)
+set "STREAM_RATE=1"
+rem KEEP_TEX = MB of just-used textures kept on a full card, so aiming in and out does not load them again (--keep-tex 24 = as before)
+set "KEEP_TEX=192"
+rem Upscaler backend: xess (default), fsr, or dittosr. Can be paired with XeSS FG.
+set "UPSCALER=xess"
+rem B580 mesh-rest workaround: off (0) on Alchemist A750 to avoid 35-72 dummy binds/frame.
+set "MESH_REST=0"
+rem Subrender recording threads: 5 (stock), 6, 7, or 8 (max). Disables title async compute.
+set "WORKERS=8"
 rem Upscaler mode: native, ultra-quality, quality, balanced, performance,
 rem ultra-performance, or a number from 0.33 to 1. Set here, it overrides the
 rem in-game menu's "Upscaler mode" (larp lets a variable win over the menu).
 set "SCALE=quality"
 rem Output resolution (your monitor's). Also overrides the menu.
 set "RESOLUTION=1920x1080"
-set "TEX_DETAIL=1"
+set "TEX_DETAIL=0"
 rem Culling waits off by default: upstream's shader fixes cover what they were for,
 rem and the ~345 full GPU barriers a frame cost 7-24%% FPS (2026-12-18 A/B, quality
 rem 1280x720, same draw counts). --cull-chain puts them back if objects flicker.
@@ -41,7 +56,42 @@ rem A value here (0.5 or 50%%) fixes it for the run and the menu can't change it
 set "CROWD="
 set "TRAFFIC="
 set "TAG="
+rem --bench flies the benchmark route and writes logs\bench-results\*.json. The route is
+rem routes\virage-reference.json if you have it, else routes\a750-short.json.
+set "LARP_BENCH_ROUTE="
+set "LARP_BENCH_OUT="
+rem --lamp-test off|all|sync|mem: for the moving dark spots under street lights (handoff doc 20).
+rem off = 16-bit shadow maps as they are (the spots come back). They are held as 32-bit float by
+rem default since 22 Dec: that cured the spots on this A750.
+rem sync = this build's own barrier speed-ups off, mem = Intel's stock pool sharing, all = both.
+set "LAMP_TEST="
+rem --hair-test all|people|strands: for hair going thin or bald at medium distance (handoff doc 24).
+rem Runs the named hand-written shaders as the translator's own: people = the two people mesh shaders,
+rem strands = the strand hair pixel shader, all = the three.
+set "HAIR_TEST="
 :parse_args
+if /i "%~1"=="--hair-test" (
+    set "HAIR_TEST=%~2"
+    set "TAG=%TAG%-hair%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--lamp-test" (
+    set "LAMP_TEST=%~2"
+    set "TAG=%TAG%-lamp%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--bench" (
+    set "LARP_BENCH_ROUTE=%ROOT%\routes\a750-short.json"
+    if exist "%ROOT%\routes\virage-reference.json" set "LARP_BENCH_ROUTE=%ROOT%\routes\virage-reference.json"
+    set "LARP_BENCH_OUT=%ROOT%\logs\bench-results"
+    set "TAG=%TAG%-bench"
+    shift
+    goto :parse_args
+)
 if /i "%~1"=="--fg" (
     set "FG=%~2"
     set "TAG=%TAG%-fg%~2"
@@ -98,6 +148,40 @@ if /i "%~1"=="--stream-budget" (
     shift
     goto :parse_args
 )
+if /i "%~1"=="--upscaler" (
+    set "UPSCALER=%~2"
+    set "TAG=%TAG%-%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--mesh-rest" (
+    set "MESH_REST=1"
+    set "TAG=%TAG%-meshrest"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--workers" (
+    set "WORKERS=%~2"
+    set "TAG=%TAG%-w%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--stream-rate" (
+    set "STREAM_RATE=%~2"
+    set "TAG=%TAG%-sr%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--keep-tex" (
+    set "KEEP_TEX=%~2"
+    set "TAG=%TAG%-keep%~2"
+    shift
+    shift
+    goto :parse_args
+)
 if /i "%~1"=="--scale" (
     set "SCALE=%~2"
     set "TAG=%TAG%-%~2"
@@ -138,9 +222,23 @@ if /i "%~1"=="--profile" (
     shift
     goto :parse_args
 )
+if /i "%~1"=="--gpu-map" (
+    set "PROFILE=1"
+    set "GPU_MAP=1"
+    set "TAG=%TAG%-gpumap"
+    shift
+    goto :parse_args
+)
 if /i "%~1"=="--dred" (
     set "DRED=1"
     set "TAG=%TAG%-dred"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--fg-cut" (
+    set "FG_CUT=%~2"
+    set "TAG=%TAG%-cut%~2"
+    shift
     shift
     goto :parse_args
 )
@@ -230,7 +328,8 @@ set "LARP_RAYMISS_ESTIMATED=1"
 rem --- SEEO Alchemist Compute/Barrier/Queue Optimizations ---
 set "LARP_ASYNC_COMPUTE_QUEUE=auto"
 set "LARP_ONE_QUEUE=0"
-set "LARP_SUBRENDER_WORKERS=5"
+set "LARP_SUBRENDER_WORKERS=%WORKERS%"
+set "LARP_TEXTURE_AT_CACHE=1"
 set "LARP_OPT_UNIFIED_CS_ROOTSIG=1"
 set "LARP_OPT_UNIFIED_GFX_ROOTSIG=1"
 set "LARP_OPT_NARROW_INDIRECT=1"
@@ -242,9 +341,26 @@ set "LARP_OPT_COPY_REPACK=1"
 set "LARP_OPT_COPY_REPACK_MAX_GAP=4096"
 set "LARP_TEXTURES_ASIDE=1"
 set "LARP_ALIAS_SHARE=uav"
+if /i "%LAMP_TEST%"=="all" set "LARP_ALIAS_SHARE=buffers"
+if /i "%LAMP_TEST%"=="mem" set "LARP_ALIAS_SHARE=buffers"
+set "LARP_INTEL_DEPTH16_AS_32=1"
+if /i "%LAMP_TEST%"=="off" set "LARP_INTEL_DEPTH16_AS_32=0"
+set "LARP_SKIP_REPLACE="
+if /i "%HAIR_TEST%"=="all" set "LARP_SKIP_REPLACE=f841ad74ec6e7367,5bd95fdec765c0d6,2d0cace65bc05bb2"
+if /i "%HAIR_TEST%"=="people" set "LARP_SKIP_REPLACE=f841ad74ec6e7367,5bd95fdec765c0d6"
+if /i "%HAIR_TEST%"=="strands" set "LARP_SKIP_REPLACE=2d0cace65bc05bb2"
+set "SYNC_OFF="
+if /i "%LAMP_TEST%"=="all" set "SYNC_OFF=1"
+if /i "%LAMP_TEST%"=="sync" set "SYNC_OFF=1"
+if defined SYNC_OFF (
+    set "LARP_OPT_NARROW_INDIRECT=0"
+    set "LARP_OPT_BUFFER_BARRIERS=0"
+    set "LARP_OPT_NARROW_CS_SYNC=0"
+    set "LARP_OPT_BARRIER_COALESCE=0"
+)
 
 rem --- SEEO Alchemist Shader & Wave Optimizations ---
-set "LARP_HOST_FLOAT=63"
+set "LARP_HOST_FLOAT=59"
 set "LARP_INTEL_NO_BUF_CLAMP=1"
 set "LARP_SHADER_OPT_CONTIG=1"
 set "LARP_SHADER_OPT_PS=1"
@@ -261,9 +377,13 @@ set "LARP_SAFE_MODE=0"
 set "LARP_COPY_SLAB_REUSE=1"
 set "LARP_TYPED_ATOMIC64=1"
 set "LARP_INTEL_MESH_SKIP=0"
+set "LARP_MESH_REST=%MESH_REST%"
 set "LARP_CULL_WAIT=%CULL_WAIT%"
 set "LARP_CARD_COPIES_MB=0"
 set "LARP_KEPT_MIPS_MB=64"
+if %KEEP_TEX% GTR 64 set "LARP_KEPT_MIPS_MB=%KEEP_TEX%"
+set "LARP_KEPT_FLOOR_MB=%KEEP_TEX%"
+set "LARP_STREAM_RATE=%STREAM_RATE%"
 set "LARP_KEPT_SWEEP=1"
 set "LARP_D3D12_BACKGROUND=0"
 set "LARP_KEEP_DRAWN_PIPELINES=0"
@@ -312,7 +432,16 @@ set "LARP_PATCH_CLZERO=1"
 set "LARP_PATCH_WAITS=1"
 set "LARP_PIPELINE_WAIT_MS=2"
 
-set "LARP_UPSCALER=xess"
+set "LARP_UPSCALER=%UPSCALER%"
+if /i "%UPSCALER%"=="dittosr" (
+    if not defined LARP_DITTOSR_PATH (
+        if exist "%ROOT%\dittosr" (
+            set "LARP_DITTOSR_PATH=%ROOT%\dittosr"
+        ) else if exist "%ROOT%\target\release\dittosr" (
+            set "LARP_DITTOSR_PATH=%ROOT%\target\release\dittosr"
+        )
+    )
+)
 set "LARP_UPSCALER_SCALE=%SCALE_ENV%"
 if "%NO_FG%"=="1" (
     set "LARP_FRAME_GENERATION=off"
@@ -320,6 +449,7 @@ if "%NO_FG%"=="1" (
 ) else (
     set "LARP_FRAME_GENERATION=%FG%"
     set "LARP_FRAME_GENERATOR=xess"
+    set "LARP_XESS_FG_SCENE_CHANGE=%FG_CUT%"
 )
 set "LARP_RESOLUTION=%RESOLUTION%"
 set "LARP_DISPLAY_MODE=borderless"
@@ -329,10 +459,13 @@ set "LARP_TEXTURE_DETAIL=%TEX_DETAIL%"
 if "%PROFILE%"=="1" (
     set "LARP_FRAME_PROF=1"
     set "LARP_GPU_PROF=auto"
+    set "LARP_PROBE_INDIRECT=1"
 ) else (
     set "LARP_FRAME_PROF=0"
     set "LARP_GPU_PROF=0"
 )
+rem GPU time of every frame by render phase and by shader. Slows the game: a short diagnostic run only.
+set "LARP_CARD_TIMES=%GPU_MAP%"
 if "%DRED%"=="1" (
     set "LARP_D3D12_DRED=1"
 ) else (
@@ -343,9 +476,9 @@ echo ===========================================================================
 echo Starting AlchemistVI — Intel Arc A-Series (Alchemist) Build (%MODE%)
 echo   Exe:      %LARP_EXE%
 echo   Game:     %LARP_GAME_EXE%
-echo   Upscaler: XeSS %SCALE% ^(x%SCALE_NUM%^): renders %RENDER_W%x%RENDER_H% -^> outputs %RESOLUTION% ^| FG=%LARP_FRAME_GENERATION%
+echo   Upscaler: %UPSCALER% %SCALE% ^(x%SCALE_NUM%^): renders %RENDER_W%x%RENDER_H% -^> outputs %RESOLUTION% ^| FG=%LARP_FRAME_GENERATION%
 echo             ^(fixed for this run; the in-game menu's upscaler mode/resolution are overridden^)
-echo   WaveOpt:  UNPIN_CS32=%LARP_WAVE_UNPIN_CS32% NO_S32_CS=%LARP_WAVE_NO_S32_CS% HOST_FLOAT=%LARP_HOST_FLOAT% AsyncQ=%LARP_ASYNC_COMPUTE_QUEUE%
+echo   WaveOpt:  UNPIN_CS32=%LARP_WAVE_UNPIN_CS32% NO_S32_CS=%LARP_WAVE_NO_S32_CS% HOST_FLOAT=%LARP_HOST_FLOAT% AsyncQ=%LARP_ASYNC_COMPUTE_QUEUE% MeshRest=%LARP_MESH_REST% Workers=%LARP_SUBRENDER_WORKERS% StreamRate=%LARP_STREAM_RATE% FgCut=%LARP_XESS_FG_SCENE_CHANGE%
 set "BUDGET_ARGS=--stream-budget %STREAM_BUDGET%"
 if defined CARD_BUDGET (
     set "BUDGET_ARGS=--card-budget %CARD_BUDGET% --stream-budget %STREAM_BUDGET%"

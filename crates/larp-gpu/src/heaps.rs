@@ -120,6 +120,7 @@ struct Heap<T = ID3D12Heap> {
     heap: T,
     size: u64,
     free: Free,
+    empty_since: Option<u64>,
 }
 
 impl<T> Heap<T> {
@@ -283,6 +284,7 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
@@ -375,7 +377,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         crate::residency::set_heap(device, &heap, prio);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap { heap: heap.clone(), size: heap_size, free: Free::first_taken(heap_size, len) };
+    let made = Heap {
+        heap: heap.clone(),
+        size: heap_size,
+        free: Free::first_taken(heap_size, len),
+        empty_since: None,
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -402,7 +409,14 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+const UPLOAD_LIMIT: usize = 8;
+const UPLOAD_IDLE_MS: u64 = 10_000;
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+
 fn spare_heap_limit(kind: usize, small_card: bool, over_target: bool) -> usize {
+    if kind == Kind::Upload as usize {
+        return if over_target { 1 } else { UPLOAD_LIMIT };
+    }
     if small_card {
         if kind == Kind::Shared as usize {
             return if over_target { 4 } else { 8 };
@@ -410,10 +424,7 @@ fn spare_heap_limit(kind: usize, small_card: bool, over_target: bool) -> usize {
         if kind == Kind::CardStreamed as usize {
             return if over_target { 1 } else { 8 };
         }
-        if kind == Kind::Card as usize
-            || kind == Kind::CardTransient as usize
-            || kind == Kind::Upload as usize
-        {
+        if kind == Kind::Card as usize || kind == Kind::CardTransient as usize {
             return 1;
         }
         if over_target { 0 } else { 1 }
@@ -424,36 +435,180 @@ fn spare_heap_limit(kind: usize, small_card: bool, over_target: bool) -> usize {
     }
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is within its kind's spare limit.
-fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let is_card = kind == Kind::Card as usize
+fn trim_upload(empty: usize, since: Option<u64>, now: u64, over_target: bool, newest: bool) -> bool {
+    if over_target {
+        return !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS);
+    }
+    empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS)
+}
+
+fn is_card_kind(kind: usize) -> bool {
+    kind == Kind::Card as usize
         || kind == Kind::CardTransient as usize
-        || kind == Kind::CardStreamed as usize;
+        || kind == Kind::CardStreamed as usize
+}
+
+fn release_heap(is_card: bool, h: Heap) {
+    let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    crate::hostmem::heap_of_pieces_gone(place, h.size);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(h);
+}
+
+struct DeferredBytes<'a> {
+    pending: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for DeferredBytes<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn reserve_release(pending: &AtomicU64, bytes: u64, over_target: bool) -> Option<DeferredBytes<'_>> {
+    if over_target {
+        return None;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .ok()?;
+    Some(DeferredBytes { pending, bytes })
+}
+
+struct ReleaseBatch {
+    heaps: Vec<(bool, Heap)>,
+    _reservation: Option<DeferredBytes<'static>>,
+}
+
+impl Drop for ReleaseBatch {
+    fn drop(&mut self) {
+        for (is_card, heap) in self.heaps.drain(..) {
+            release_heap(is_card, heap);
+        }
+    }
+}
+
+/// WDDM heap destruction can block a recording thread for tens of milliseconds.
+/// Defer to the host's below-normal release thread (`crate::host::release_queue`)
+/// while under budget and within [`MAX_DEFERRED_BYTES`]; otherwise, and when
+/// the thread refuses the batch, drop it right here, off every pool lock.
+/// Only heaps with no live piece get here (a piece is given back when the host
+/// destroys its buffer, which waits for the last submission that used it), so
+/// no submission can still use what is released.
+fn retire_heaps(heaps: Vec<(bool, Heap)>) {
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    if heaps.is_empty() {
+        return;
+    }
+    let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
+    let reservation = reserve_release(&PENDING, bytes, crate::cardmem::over_target());
+    let batch = ReleaseBatch { heaps, _reservation: reservation };
+    if batch._reservation.is_none() {
+        return;
+    }
+    if let Some(queue) = crate::host::release_queue() {
+        // A refusal comes back and drops here, as with no thread at all.
+        drop(queue.offer(batch, bytes));
+    }
+}
+
+/// Releases the empty heaps of the card kinds beyond `keep` spares of each
+/// (no hold delay), for the card-memory trim and for recovery from a refused
+/// commit. Only a heap with every piece free goes (a buffer's piece is given
+/// back when the host destroys the buffer, after the last submission that
+/// names it; a [`Tiles`] once no tile maps it), so nothing the card may still
+/// use is released. Done on the caller's thread, outside the pool lock.
+/// Returns the bytes released.
+pub(crate) fn drain_empty_card_heaps(keep: usize) -> u64 {
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for kind in [Kind::Card, Kind::CardTransient, Kind::CardStreamed] {
+            let mut spare = 0;
+            for slot in pools[kind as usize].heaps.iter_mut() {
+                if !slot.as_ref().is_some_and(Heap::empty) {
+                    continue;
+                }
+                if spare < keep {
+                    spare += 1;
+                } else if let Some(heap) = slot.take() {
+                    released.push((true, heap));
+                }
+            }
+        }
+    }
+    let bytes = released.iter().map(|(_, heap)| heap.size).sum();
+    drop(ReleaseBatch { heaps: released, _reservation: None });
+    bytes
+}
+
+/// Called once per second from the host tick: trims cold empty `Kind::Upload`
+/// spare heaps that have been idle >= `UPLOAD_IDLE_MS`.
+pub(crate) fn second() {
+    let over_target = crate::cardmem::over_target();
+    let now = crate::host::now_ms();
+    let mut retired = Vec::new();
+    {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        let empty = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+        let newest = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since)))
+            .max_by_key(|&(_, since)| since)
+            .map(|(i, _)| i);
+        for (i, slot) in pool.heaps.iter_mut().enumerate() {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, over_target, newest == Some(i)))
+            {
+                if let Some(heap) = slot.take() {
+                    retired.push((false, heap));
+                }
+                if !over_target {
+                    break;
+                }
+            }
+        }
+    }
+    retire_heaps(retired);
+}
+
+/// A piece free again: joined with the free pieces beside it. A heap it
+/// leaves empty is released (via the async reaper when under budget) unless
+/// it is within its kind's spare limit.
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let is_card = is_card_kind(kind);
     let spare_limit = spare_heap_limit(kind, crate::cardmem::small_card(), crate::cardmem::over_target());
+    let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        let became_empty = h.empty();
+        if became_empty && h.empty_since.is_none() {
+            h.empty_since = Some(now);
+        }
         let other_empty = pool
             .heaps
             .iter()
             .enumerate()
             .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty))
             .count();
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty >= spare_limit {
+        if became_empty && other_empty >= spare_limit {
             pool.heaps[heap].take()
         } else {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        retire_heaps(vec![(is_card, h)]);
     }
 }
 
@@ -728,7 +883,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP), empty_since: None })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -789,7 +944,9 @@ mod tests {
     /// `Shadow::uploaded_copy`) as it asks for it: a card-heap piece in the
     /// copies' pool with unordered access, of the asked width, given back
     /// when the host destroys it and then taken by the next one; a copy past
-    /// the largest piece is left to the caller, which commits it. Skipped
+    /// the largest piece is left to the caller, which commits it. The host
+    /// may destroy a buffer some time after its last release (it does behind
+    /// other tests' work), so the piece is waited for, up to a limit. Skipped
     /// without a D3D12 device.
     #[test]
     fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
@@ -826,9 +983,17 @@ mod tests {
             // SAFETY: as above.
             let at = unsafe { placed.GetGPUVirtualAddress() };
             drop(placed);
-            let again = copy(size).expect("placed again");
-            // SAFETY: as above.
-            assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
+            let taken_again = (0..5000).any(|_| {
+                let again = copy(size).expect("placed again");
+                // SAFETY: as above.
+                let same = unsafe { again.GetGPUVirtualAddress() } == at;
+                drop(again);
+                if !same {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                same
+            });
+            assert!(taken_again, "the piece of {size} bytes given back is taken again");
         }
         assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
     }
@@ -891,5 +1056,27 @@ mod tests {
         assert_eq!(spare_heap_limit(Kind::Card as usize, true, true), 1);
         assert_eq!(spare_heap_limit(Kind::Shared as usize, false, false), 1);
         assert_eq!(spare_heap_limit(Kind::Shared as usize, false, true), 0);
+        assert_eq!(spare_heap_limit(Kind::Upload as usize, true, false), UPLOAD_LIMIT);
+        assert_eq!(spare_heap_limit(Kind::Upload as usize, true, true), 1);
+    }
+
+    #[test]
+    fn deferred_release_caps_pending_bytes_and_upload_trim_respects_idle() {
+        let pending = AtomicU64::new(0);
+        assert!(reserve_release(&pending, 64 << 20, true).is_none());
+        let a = reserve_release(&pending, 128 << 20, false).expect("first fits");
+        let b = reserve_release(&pending, 128 << 20, false).expect("second fits");
+        assert!(reserve_release(&pending, 1, false).is_none());
+        drop(a);
+        let c = reserve_release(&pending, 128 << 20, false).expect("reclaimed slot fits");
+        drop((b, c));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        assert!(!trim_upload(2, Some(0), 20_000, false, true));
+        assert!(!trim_upload(3, Some(15_000), 20_000, false, false));
+        assert!(trim_upload(3, Some(5_000), 20_000, false, false));
+        assert!(trim_upload(1, Some(19_000), 20_000, true, false));
+        assert!(!trim_upload(1, Some(15_000), 20_000, true, true));
+        assert!(trim_upload(1, Some(5_000), 20_000, true, true));
     }
 }

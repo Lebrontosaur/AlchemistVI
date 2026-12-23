@@ -48,7 +48,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
+            Some(part) => super::host_signature(part.data),
             None => Ok(Vec::new()),
         }
     };
@@ -186,6 +186,21 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
             },
         ));
     }
+    // A native 16-bit element is handed on as it is (its type and columns), or not at all.
+    for (e, src) in &outputs {
+        let from = match *src {
+            Src::Pass { id, col } | Src::Corner { id, col, .. } => Some((inputs[id].comp, col + e.cols <= inputs[id].cols)),
+            _ => None,
+        };
+        let fits = match from {
+            Some((comp, whole)) if e.is_16bit() || matches!(comp, 2 | 3 | 8) => comp == e.comp && whole,
+            None => !e.is_16bit(),
+            _ => true,
+        };
+        if !fits {
+            return Err(unsupported("a 16-bit element the geometry stage cannot hand on"));
+        }
+    }
     let scalars: u32 = outputs.iter().map(|(e, _)| u32::from(e.cols)).sum();
     if scalars * 3 > MAX_SCALARS {
         return Err(unsupported(
@@ -208,8 +223,8 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
             let float = e.comp == 9;
             for c in 0..e.cols {
                 let value = match *src {
-                    Src::Pass { id, col } => column(&mut s, id, col + c, vertex, float),
-                    Src::Corner { k, id, col } => column(&mut s, id, col + c, k as u32, float),
+                    Src::Pass { id, col } => column(&mut s, id, col + c, vertex, e.comp),
+                    Src::Corner { k, id, col } => column(&mut s, id, col + c, k as u32, e.comp),
                     Src::Weights => s.m.f32(if u32::from(c) == vertex {
                         1f32.to_bits()
                     } else {
@@ -224,13 +239,9 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
                         }
                     }
                 };
-                let name = if float {
-                    "storeOutput.f32"
-                } else {
-                    "storeOutput.i32"
-                };
+                let name = format!("storeOutput{}", s.io_type(e.comp).0);
                 let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(c), value];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+                s.op(b, &name, Attr::NoUnwind, s.t.void, 5, &args);
             }
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
@@ -240,22 +251,24 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(s.finish())
 }
 
-/// Column `col` of the vertex shader's output `id` at `vertex`, as the output's type
-/// (`float`): a column past the element's reads zero.
-fn column(s: &mut Shader, id: usize, col: u8, vertex: u32, float: bool) -> V {
+/// Column `col` of the vertex shader's output `id` at `vertex`, as the output's component type
+/// `comp` (a 16-bit one is only read as its own type): a column past the element's reads zero.
+fn column(s: &mut Shader, id: usize, col: u8, vertex: u32, comp: u8) -> V {
+    let float = comp == 9;
     let e = &s.inputs[id];
     if col >= e.cols {
         return if float { s.m.f32(0) } else { s.m.i32(0) };
     }
-    let input_float = e.comp == 9;
-    let (name, ty) = if input_float {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
-    };
+    let in_comp = e.comp;
+    let input_float = in_comp == 9;
+    let (suffix, ty) = s.io_type(in_comp);
+    let name = format!("loadInput{suffix}");
     let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
     let entry = s.entry;
-    let v = s.op(entry, name, Attr::ReadNone, ty, 4, &args);
+    let v = s.op(entry, &name, Attr::ReadNone, ty, 4, &args);
+    if in_comp == comp {
+        return v;
+    }
     match (input_float, float) {
         (true, false) => s.m.cast(entry, super::bitcode::Cast::Bitcast, v, s.t.i32),
         (false, true) => s.m.cast(entry, super::bitcode::Cast::Bitcast, v, s.t.f32),

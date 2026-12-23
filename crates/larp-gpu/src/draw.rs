@@ -1355,15 +1355,20 @@ impl Seen {
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        // Test the local bitset before syncing: `sync` can only clear bits,
+        // never set them, so a 0 bit avoids atomic loads on `HostList`.
         if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Counts)
+            if kind != ResourceType::Srv || !self.texture.test(n) {
+                return None;
+            }
+            self.textures_now(list);
+            self.texture.test(n).then_some(Lasts::Counts)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
+            }
+            if !self.write.test(n) {
+                return None;
             }
             self.refreshes_now(list);
             self.write.test(n).then_some(Lasts::Counts)
@@ -1373,6 +1378,9 @@ impl Seen {
             }
             if self.object_read.test(n) {
                 return Some(Lasts::Opening);
+            }
+            if !self.read.test(n) {
+                return None;
             }
             self.refreshes_now(list);
             self.read.test(n).then_some(Lasts::Counts)
@@ -2821,17 +2829,6 @@ enum Arg {
     Constants,
 }
 
-/// One root parameter's argument as the host list has it.
-#[derive(Default)]
-struct Had {
-    /// 0 while not known, else the [`Arg`].
-    kind: u8,
-    /// A view's address or a table's handle.
-    value: u64,
-    /// A block of constants.
-    words: Vec<u32>,
-}
-
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
@@ -2847,30 +2844,116 @@ struct Had {
 /// again (`State::host_compute_lost`, `State::set_again`). A dword written
 /// alone into a block of constants leaves the block not known
 /// ([`Sent::forget`]).
-#[derive(Default)]
+const HAD_INLINE_WORDS: usize = 32;
+
+/// Dense 16-byte root parameter slot (4 params per 64-byte cache line) for
+/// `Arg::Srv`/`Cbv`/`Uav`/`Table`/`Constants` tracking in [`Sent`].
+#[derive(Clone, Copy, Default)]
+struct SentSlot {
+    value: u64,
+    kind: u8,
+}
+
+/// Stored words for a root-constants parameter, kept out-of-line from
+/// [`SentSlot`] so non-constant root params stay dense.
+struct ConstWords {
+    inline_len: u8,
+    inline: [u32; HAD_INLINE_WORDS],
+    overflow: Vec<u32>,
+}
+
+impl Default for ConstWords {
+    fn default() -> Self {
+        Self { inline_len: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+    }
+}
+
+impl ConstWords {
+    #[inline]
+    fn words(&self) -> &[u32] {
+        let n = usize::from(self.inline_len);
+        if n <= HAD_INLINE_WORDS { &self.inline[..n] } else { &self.overflow }
+    }
+
+    #[inline]
+    fn set_words(&mut self, values: &[u32]) {
+        if values.len() <= HAD_INLINE_WORDS {
+            self.inline[..values.len()].copy_from_slice(values);
+            self.inline_len = values.len() as u8;
+        } else {
+            self.inline_len = u8::MAX;
+            self.overflow.clear();
+            self.overflow.extend_from_slice(values);
+        }
+    }
+}
+
+/// The root arguments the host list has, by bind point (graphics, compute)
+/// and root parameter, as the binds sent them under the root signature set
+/// there ([`State::host_roots`]): a bind sends an argument only if it is
+/// another than the list has.
+///
+/// Known from the root signature's set on ([`Sent::begin`]). A dword written
+/// alone into a block of constants leaves the block not known
+/// ([`Sent::forget`]).
 struct Sent {
-    had: [Vec<Had>; 2],
+    slots: [[SentSlot; 64]; 2],
+    /// Bitmask of parameters whose `slots[bp][param]` entry is currently known.
+    /// `Sent::begin` clears this in one store instead of striding a Vec.
+    valid: [u64; 2],
+    const_params: [Vec<(u32, ConstWords)>; 2],
+    /// Fallback for any rare root param index >= 64.
+    overflow: [Vec<(u32, SentSlot)>; 2],
+}
+
+impl Default for Sent {
+    fn default() -> Self {
+        Self {
+            slots: [[SentSlot::default(); 64]; 2],
+            valid: [0; 2],
+            const_params: [Vec::new(), Vec::new()],
+            overflow: [Vec::new(), Vec::new()],
+        }
+    }
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
+    #[inline]
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        let bp = usize::from(compute);
+        self.valid[bp] = 0;
+        if !self.overflow[bp].is_empty() {
+            self.overflow[bp].clear();
+        }
     }
 
+    #[inline]
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
-            h.kind = 0;
+        let bp = usize::from(compute);
+        if param < 64 {
+            self.valid[bp] &= !(1u64 << param);
+        } else if let Some(pos) = self.overflow[bp].iter().position(|&(p, _)| p == param) {
+            self.overflow[bp].swap_remove(pos);
         }
     }
 
-    fn at(&mut self, compute: bool, param: u32) -> &mut Had {
-        let had = &mut self.had[usize::from(compute)];
-        if had.len() <= param as usize {
-            had.resize_with(param as usize + 1, Had::default);
+    #[cfg(test)]
+    fn slot_state(&self, compute: bool, param: u32) -> (u8, u64) {
+        let bp = usize::from(compute);
+        if param < 64 {
+            if self.valid[bp] & (1u64 << param) == 0 {
+                return (0, 0);
+            }
+            let s = self.slots[bp][param as usize];
+            (s.kind, s.value)
+        } else {
+            self.overflow[bp]
+                .iter()
+                .find(|&&(p, _)| p == param)
+                .map_or((0, 0), |&(_, s)| (s.kind, s.value))
         }
-        &mut had[param as usize]
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -2883,12 +2966,31 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
-            add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
-            return;
+        let bp = usize::from(compute);
+        if param < 64 {
+            let bit = 1u64 << param;
+            let was_valid = self.valid[bp] & bit != 0;
+            let slot = &mut self.slots[bp][param as usize];
+            if was_valid && (slot.kind, slot.value) == (kind as u8, value) {
+                add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+                return;
+            }
+            self.valid[bp] |= bit;
+            slot.kind = kind as u8;
+            slot.value = value;
+        } else {
+            let entry = self.overflow[bp].iter_mut().find(|(p, _)| *p == param);
+            if let Some((_, slot)) = entry {
+                if (slot.kind, slot.value) == (kind as u8, value) {
+                    add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+                    return;
+                }
+                slot.kind = kind as u8;
+                slot.value = value;
+            } else {
+                self.overflow[bp].push((param, SentSlot { value, kind: kind as u8 }));
+            }
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2910,20 +3012,37 @@ impl Sent {
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
-        let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let bp = usize::from(compute);
+        let was_valid = if param < 64 {
+            let bit = 1u64 << param;
+            let known = self.valid[bp] & bit != 0 && self.slots[bp][param as usize].kind == Arg::Constants as u8;
+            self.valid[bp] |= bit;
+            self.slots[bp][param as usize].kind = Arg::Constants as u8;
+            self.slots[bp][param as usize].value = 0;
+            known
+        } else if let Some((_, slot)) = self.overflow[bp].iter_mut().find(|(p, _)| *p == param) {
+            let known = slot.kind == Arg::Constants as u8;
+            slot.kind = Arg::Constants as u8;
+            slot.value = 0;
+            known
+        } else {
+            self.overflow[bp].push((param, SentSlot { value: 0, kind: Arg::Constants as u8 }));
+            false
+        };
+        let list = &mut self.const_params[bp];
+        let words = match list.iter().position(|(p, _)| *p == param) {
+            Some(i) => &mut list[i].1,
+            None => {
+                list.push((param, ConstWords::default()));
+                &mut list.last_mut().unwrap().1
+            }
+        };
+        let previous = was_valid.then_some(words.words());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
-        had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
-            had.words.clear();
-            had.words.extend_from_slice(values);
-        }
+        words.set_words(values);
         range
     }
 
@@ -3663,6 +3782,18 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let next_depth = crate::descriptor::dsv_record(depth);
+        if self.targets_set
+            && next_depth == self.depth_view
+            && same_target_views(
+                self.target_handles.len(),
+                &self.target_views,
+                handles,
+                crate::descriptor::rtv_record,
+            )
+        {
+            return;
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -3677,7 +3808,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = next_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -4044,6 +4175,19 @@ impl State {
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
+    }
+
+    /// Remember the two colour textures bound by the hair resolve.
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
     }
 
     /// The bound heap holding `handle`.
@@ -5399,6 +5543,9 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            self.note_hair_tables();
         }
         if self.sky_miss_left_out(p) {
             once!("reflections' miss program skipped for opaque surfaces (LARP_RT=0; LARP_RAYMISS_KEEP=1 runs it)");
@@ -8135,6 +8282,9 @@ impl State {
             ));
             return Prepare::Dropped;
         }
+        if kind == DISPATCH && p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            self.note_hair_tables();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8173,6 +8323,14 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Ahead of the argument refresh and the fetch: the distant windows' culling
+        // wrote both the arguments and what the shaders read.
+        if kind != DISPATCH
+            && p.stages.iter().any(|s| crate::indirect::is_window_mask_stage(s.shader.stage, &s.shader.hash))
+            && window_fence_enabled()
+        {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8520,6 +8678,7 @@ impl State {
                         size: [of.Width as u32, of.Height],
                         slices: 1,
                         depth_size: [of.Width as u32, of.Height],
+                        depth_res: 0,
                         overwrite: is_water,
                     },
                 )
@@ -8693,6 +8852,7 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
                 depth_size: [seen.Width as u32, seen.Height],
+                depth_res,
                 overwrite: is_water,
             },
         );
@@ -8788,6 +8948,31 @@ fn split_report(frames: f64) {
     );
 }
 
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("LARP_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (LARP_WINDOW_FENCE)");
+        on
+    })
+}
+
+#[test]
+fn window_fence_defaults_on_and_zero_disables_it() {
+    for on in [None, Some(""), Some("1"), Some("unknown")] {
+        assert!(window_fence_setting(on), "{on:?}");
+    }
+    for off in ["0", " 0 \n"] {
+        assert!(!window_fence_setting(Some(off)), "{off:?}");
+    }
+}
+
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
@@ -8802,7 +8987,7 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
@@ -9783,10 +9968,7 @@ mod tests {
         let tables = crate::shadow::heap_table_zeros().expect("a buffer of table zeros");
         assert_ne!(zeros, tables);
         let mut state = Box::<State>::default();
-        let bound = |state: &State, param: usize| {
-            let had = &state.sent.had[0][param];
-            (had.kind, had.value)
-        };
+        let bound = |state: &State, param: usize| state.sent.slot_state(false, param as u32);
         assert!(root_at(&mut state.sent, &list, Arg::Cbv, None, 1, false));
         assert_eq!(bound(&state, 1), (Arg::Cbv as u8, zeros));
         assert!(root_at(&mut state.sent, &list, Arg::Srv, None, 2, false));
@@ -10683,6 +10865,38 @@ fn indirect_root_heading_does_not_invent_a_grid() {
         dropped_root_heading(Some([2, 0, 1])),
         "  its roots (2x0x1):"
     );
+}
+
+// A missing record compacts target_views. A later, shorter binding can
+// match all surviving views but must still rebind the full target set.
+fn same_target_views<T: PartialEq>(
+    previous_handles: usize,
+    views: &[T],
+    handles: &[u64],
+    mut resolve: impl FnMut(u64) -> Option<T>,
+) -> bool {
+    previous_handles == views.len()
+        && handles.len() == views.len()
+        && handles.iter().zip(views).all(|(&handle, view)| resolve(handle).as_ref() == Some(view))
+}
+
+#[test]
+fn same_target_views_detects_matching_and_changed_targets() {
+    let resolve = |h: u64| (h != 0 && h != 99).then_some(h * 10);
+    // Matching target list skips rebind.
+    assert!(same_target_views(2, &[10u64, 20], &[1, 2], resolve));
+    // Empty target list matches empty list.
+    assert!(same_target_views(0, &[] as &[u64], &[], resolve));
+    // Changed view value or order triggers rebind.
+    assert!(!same_target_views(2, &[10u64, 20], &[1, 3], resolve));
+    assert!(!same_target_views(2, &[10u64, 20], &[2, 1], resolve));
+    // Changed length triggers rebind.
+    assert!(!same_target_views(2, &[10u64, 20], &[1], resolve));
+    assert!(!same_target_views(1, &[10u64], &[1, 2], resolve));
+    // Compacted previous list (missing record) always rebinds.
+    assert!(!same_target_views(2, &[10u64], &[1], resolve));
+    // Handle that fails to resolve now triggers rebind.
+    assert!(!same_target_views(2, &[10u64, 20], &[1, 99], resolve));
 }
 
 fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {

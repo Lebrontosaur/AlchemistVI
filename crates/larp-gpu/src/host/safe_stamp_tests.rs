@@ -478,7 +478,6 @@ mod mock_host {
                 nvidia_driver: false,
                 intel_ext: None,
                 uma: Some(false),
-                cache_coherent_uma: false,
             });
             let submitted_ptr = (&raw const host.submitted) as usize;
             graphics_state.lock().unwrap_or_else(|e| e.into_inner()).submitted_ptr = submitted_ptr;

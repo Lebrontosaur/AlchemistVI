@@ -11,6 +11,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -30,6 +31,10 @@ const MIN_REBAR_TOTAL_BYTES: u64 = 1 << 30;
 const MIN_REBAR_FREE_HEADROOM: u64 = 256 << 20;
 
 const INTEL_VENDOR_ID: u32 = 0x8086;
+
+/// Intel's emulation of 64-bit atomics on typed resources is on for the host
+/// device, and the textures it works on are made through Intel's extension.
+static ATOMIC64_TEXTURES: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 pub(crate) struct IntcExtensionContext {
@@ -556,6 +561,40 @@ pub(crate) fn before_host_device(adapter: &windows::Win32::Graphics::Dxgi::IDXGI
     let result = unsafe { set(raw.0, &IntcD3d12Feature { emulated_typed_64bit_atomics: 1 }) };
     drop(raw);
     tracing::info!(?result, "64-bit atomics on typed resources: Intel's emulation asked for (LARP_TYPED_ATOMIC64)");
+    let textures = atomic64_textures_wanted(std::env::var("LARP_TYPED_ATOMIC64_TEXTURES").ok().as_deref());
+    ATOMIC64_TEXTURES.store(result.is_ok() && textures, Ordering::Relaxed);
+}
+
+/// `LARP_TYPED_ATOMIC64_TEXTURES`: on unless `0`, `off`, `false` or `no`.
+fn atomic64_textures_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn needs_emulated_atomic64_when(emulated: bool, format: u32, flags: u32, samples: u32) -> bool {
+    // R32G32_TYPELESS, R32G32_UINT, R32G32_SINT.
+    const R32G32: [u32; 3] = [15, 17, 18];
+    const UNORDERED: u32 = 0x4;
+    emulated && flags & UNORDERED != 0 && samples <= 1 && R32G32.contains(&format)
+}
+
+/// Whether a title texture of DXGI `format` with resource `flags` has to be
+/// made through Intel's extension: the emulated 64-bit atomics (the title's
+/// `CS_VisHair`) need a layout of the driver's own that a plain texture lacks.
+pub(crate) fn needs_emulated_atomic64(format: u32, flags: u32, samples: u32) -> bool {
+    needs_emulated_atomic64_when(ATOMIC64_TEXTURES.load(Ordering::Relaxed), format, flags, samples)
+}
+
+/// The legacy state equal to an enhanced barrier layout, for creation through
+/// Intel's extension, which takes legacy states; `None` for the others.
+pub(crate) fn legacy_state_of_layout(layout: u32) -> Option<D3D12_RESOURCE_STATES> {
+    Some(match layout {
+        0 => D3D12_RESOURCE_STATE_COMMON,
+        3 => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        6 => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        7 => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        8 => D3D12_RESOURCE_STATE_COPY_DEST,
+        _ => return None,
+    })
 }
 
 impl IntelExtContext {
@@ -698,6 +737,71 @@ impl IntelExtContext {
     fn device_removed(&self) -> bool {
         // SAFETY: read-only status query on a live D3D12 device reference.
         unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// A title texture for the emulated 64-bit typed atomics
+    /// ([`needs_emulated_atomic64`]), committed in the card's memory; `None`
+    /// where the extension has no such call or refuses it (said once).
+    pub(crate) fn emulated_atomic64_texture(
+        &self,
+        desc: &D3D12_RESOURCE_DESC,
+        state: D3D12_RESOURCE_STATES,
+        clear: Option<*const D3D12_CLEAR_VALUE>,
+    ) -> Option<ID3D12Resource> {
+        if self.device_removed() {
+            return None;
+        }
+        let create = self.lib.create_committed_resource1?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let ext_desc = IntcD3d12ResourceDesc0002 {
+            base: IntcD3d12ResourceDesc0001 {
+                base: IntcD3d12ResourceDesc { d3d12_desc: desc, texture2d_array_mip_pack: 0 },
+                emulated_typed_64bit_atomics: 1,
+            },
+            resource_flag_cpu_visible_video_memory: 0,
+        };
+        let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_null() {
+            return None;
+        }
+        let mut made: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the context's lock is held; the description, the clear
+        // value and the interface id live through the call.
+        let hr = unsafe {
+            create(
+                guard.0,
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &ext_desc,
+                state,
+                clear.unwrap_or(std::ptr::null()),
+                &ID3D12Resource::IID,
+                &mut made,
+            )
+        };
+        drop(guard);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if hr.is_err() || made.is_null() {
+            SAID.call_once(|| {
+                tracing::warn!(
+                    ?hr,
+                    ?desc,
+                    "64-bit atomics on typed resources: Intel's extension refused a texture; made as before (said once)"
+                );
+            });
+            return None;
+        }
+        SAID.call_once(|| {
+            tracing::info!(
+                width = desc.Width,
+                height = desc.Height,
+                format = desc.Format.0,
+                "64-bit atomics on typed resources: their textures are made through Intel's extension \
+                 (LARP_TYPED_ATOMIC64_TEXTURES=0: as before)"
+            );
+        });
+        // SAFETY: the resource the call above made, owned here.
+        Some(unsafe { ID3D12Resource::from_raw(made) })
     }
 
     pub(crate) fn rebar_ready(&self) -> bool {
@@ -947,5 +1051,35 @@ impl IntelExtContext {
             tracing::info!(error = %last_err, "Intel CPU-Visible VRAM unavailable; falling back to standard upload");
         }
         Err(last_err)
+    }
+}
+
+#[cfg(test)]
+mod atomic64_tests {
+    use super::*;
+
+    #[test]
+    fn the_textures_are_on_unless_turned_off() {
+        for v in [None, Some(""), Some("1"), Some("on")] {
+            assert!(atomic64_textures_wanted(v), "{v:?}");
+        }
+        for v in [Some("0"), Some(" 0 "), Some("OFF"), Some("false"), Some("no")] {
+            assert!(!atomic64_textures_wanted(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn only_unordered_r32g32_textures_take_the_emulation() {
+        for format in [15, 17, 18] {
+            assert!(needs_emulated_atomic64_when(true, format, 0x4, 1));
+            assert!(needs_emulated_atomic64_when(true, format, 0x5, 1));
+        }
+        assert!(!needs_emulated_atomic64_when(false, 17, 0x4, 1), "emulation off");
+        assert!(!needs_emulated_atomic64_when(true, 17, 0x1, 1), "not unordered");
+        assert!(!needs_emulated_atomic64_when(true, 16, 0x4, 1), "R32G32_FLOAT");
+        assert!(!needs_emulated_atomic64_when(true, 17, 0x4, 4), "multisampled");
+        assert_eq!(legacy_state_of_layout(3), Some(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        assert_eq!(legacy_state_of_layout(6), Some(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+        assert_eq!(legacy_state_of_layout(2), None);
     }
 }

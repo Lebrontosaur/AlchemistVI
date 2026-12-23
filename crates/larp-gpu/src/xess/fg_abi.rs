@@ -240,6 +240,7 @@ pub type GetLastPresentStatus = unsafe extern "C" fn(Handle, *mut PresentStatus)
 pub type SetLoggingCallback = unsafe extern "C" fn(Handle, i32, FgLogCallback, *mut c_void) -> i32;
 pub type Destroy = unsafe extern "C" fn(Handle) -> i32;
 pub type SetLatencyReduction = unsafe extern "C" fn(Handle, Xell) -> i32;
+pub type SetSceneChangeThreshold = unsafe extern "C" fn(Handle, f32) -> i32;
 pub type SetNumInterpolatedFrames = unsafe extern "C" fn(Handle, u32) -> i32;
 pub type D3d12CreateContext = unsafe extern "C" fn(device: *mut c_void, *mut Handle) -> i32;
 pub type D3d12InitFromSwapChainDesc = unsafe extern "C" fn(

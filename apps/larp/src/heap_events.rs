@@ -122,7 +122,19 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicUsize, Ordering, Pool};
+    use super::{AtomicUsize, Ordering, Pool, writeback_result};
+
+    #[test]
+    fn skipped_writeback_returns_what_the_titles_lea_leaves_in_rax() {
+        // `lea rax, [rdx + rcx - 1]` with rcx the address and rdx the length.
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        // A length of zero: the byte before the address.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        // Wrapping as the `lea` does, never a panic on a title thread.
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
 
     #[test]
     fn mark_selects_only_aligned_pages_inside_the_pool() {
@@ -198,27 +210,56 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is fed and
+/// [`skip_title_clwb`]: all the function does is `clwb` each cache line of
+/// the range, which on the console hands CPU-written lines to the GPU. Here
+/// the range is ordinary memory whose bytes the feed has just been told of;
+/// the instruction changes nothing a later read returns and orders no store,
+/// and running it costs a pass over the range. With the feed off, or before
+/// the table is set, the function runs as it was.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
     }
+    // The feed is asked again: one that found it cannot be fed turns off for
+    // good, and from then on the function runs.
+    if skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
+    }
     original(address, len)
+}
+
+/// `LARP_SKIP_TITLE_CLWB` (on unless an off word): while the heap is fed,
+/// `xmem_cache_writeback_range` is not run after its range is heard
+/// ([`written_back`]). Read once.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SKIP_TITLE_CLWB").unwrap_or(true))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: its first
+/// instruction is `lea rax, [rdx + rcx - 1]` and nothing after it writes
+/// `rax` (the loop is `and rcx, -64`, then `clwb [rcx]`, `add rcx, 64`,
+/// `cmp rcx, rax`, `jbe`, and `ret`), so the address of the range's last
+/// byte, wrapping as the `lea` does.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1593,4 +1634,5 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    tracing::info!(skip = skip_title_clwb(), "hook: xmem_cache_writeback_range: clwb loop skipped while the heap is fed (LARP_SKIP_TITLE_CLWB)");
 }

@@ -5,16 +5,18 @@
 //! `RV_ONLY_NOW`) and left-handed camera matrices right before `Present`, and toggles 2x/3x/4x
 //! multi-frame generation live from F10 / `settings.ini` (`frame_generator = xess`).
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use super::abi::{load_xess_dll, proc_addr};
@@ -41,6 +43,7 @@ struct FgLib {
     destroy: abi::Destroy,
     set_latency_reduction: abi::SetLatencyReduction,
     set_interpolated: abi::SetNumInterpolatedFrames,
+    set_scene_change: abi::SetSceneChangeThreshold,
     create: abi::D3d12CreateContext,
     init: abi::D3d12InitFromSwapChainDesc,
     swap_chain: abi::D3d12GetSwapChainPtr,
@@ -78,7 +81,16 @@ struct State {
     presenting: bool,
     used_reflex: bool,
     last_present: Option<Instant>,
+    /// The queue the proxy swapchain presents on, drained before its context is destroyed.
+    queue: Option<ID3D12CommandQueue>,
+    /// Tagged depth/motion-vector copies of the last [`MAX_KEPT`] presents, kept so the pool
+    /// that made them cannot overwrite one XeSS-FG may still read; retired through
+    /// `crate::host::retire`, never dropped while a submission may use them.
+    kept: VecDeque<Kept>,
 }
+
+type Kept = Box<dyn std::any::Any + Send>;
+const MAX_KEPT: usize = 2;
 
 // SAFETY: handles are accessed exclusively under `STATE`.
 unsafe impl Send for State {}
@@ -94,6 +106,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     presenting: false,
     used_reflex: false,
     last_present: None,
+    queue: None,
+    kept: VecDeque::new(),
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -152,6 +166,15 @@ fn parse_flags(value: Option<&str>) -> Option<u32> {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     }
+}
+
+/// `LARP_XESS_FG_SCENE_CHANGE`: how readily XeSS-FG takes two frames for a
+/// change of scene and shows no generated frame between them, 0 to 1 (Intel's
+/// default 0.7; higher: more readily). At a low frame rate a fast turn of the
+/// camera uncovers more than a generated frame can fill, which shows as holes
+/// for that one frame.
+fn parse_scene_change(value: Option<&str>) -> Option<f32> {
+    value?.trim().parse::<f32>().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
 pub(crate) fn start_flags() -> u32 {
@@ -242,6 +265,7 @@ fn load_lib() -> Result<&'static FgLib, String> {
             destroy: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainDestroy"),
             set_latency_reduction: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainSetLatencyReduction"),
             set_interpolated: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainSetNumInterpolatedFrames"),
+            set_scene_change: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainSetSceneChangeThreshold"),
             create: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainD3D12CreateContext"),
             init: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainD3D12InitFromSwapChainDesc"),
             swap_chain: get!(fg_mod, FG_LIBRARY, c"xefgSwapChainD3D12GetSwapChainPtr"),
@@ -301,6 +325,17 @@ pub(crate) fn will_own_xell() -> bool {
 
 pub(crate) fn live() -> bool {
     LIVE.load(Acquire)
+}
+
+/// The frames generated to each of the title's that card memory is held
+/// for: what is asked, up to what the SDK offered at the swap chain's
+/// creation, while XeSS-FG owns the swap chain (also while a menu pauses
+/// generation). 0 without the proxy swap chain or with frame generation off.
+pub(crate) fn reserved_generated_each() -> u32 {
+    if !LIVE.load(Acquire) {
+        return 0;
+    }
+    crate::dlssfg::asked_count().min(MAX_INTERPOLATED.load(Relaxed))
 }
 
 pub(crate) fn active_for_inputs() -> bool {
@@ -552,6 +587,15 @@ fn make_swapchain(
     if !abi::ok(code) {
         return Err(fail(format!("xefgSwapChainD3D12InitFromSwapChainDesc: {} ({code})", abi::result_name(code))));
     }
+    if let Some(threshold) = parse_scene_change(std::env::var("LARP_XESS_FG_SCENE_CHANGE").ok().as_deref()) {
+        // SAFETY: initialized context.
+        let code = unsafe { (fg.set_scene_change)(handle, threshold) };
+        if abi::ok(code) {
+            tracing::info!(threshold, "XeSS-FG: scene change threshold set (Intel's default 0.7)");
+        } else {
+            tracing::warn!(threshold, code, result = abi::result_name(code), "XeSS-FG: scene change threshold refused; Intel's default stays");
+        }
+    }
     let mut used = init;
     // SAFETY: initialized context and valid output struct.
     let asked = unsafe { (fg.init_params)(handle, &mut used) };
@@ -630,6 +674,7 @@ pub(crate) fn swap_chain(
             SWAPCHAIN_BUFFERS.store(desc.BufferCount, Relaxed);
             MAX_INTERPOLATED.store(max, Relaxed);
             s.live = Some(live);
+            s.queue = Some(queue.clone());
             LIVE.store(true, Release);
             Some(swap_chain)
         }
@@ -665,14 +710,74 @@ pub(crate) fn resizing() {
 
 pub(crate) fn window_destroyed() {
     let Ok(fg) = load_lib() else { return };
-    let mut s = state();
-    if let Some(live) = s.live.take() {
-        // SAFETY: caller dropped the proxy swapchain COM reference before calling this.
-        let _ = unsafe { (fg.destroy)(live.handle) };
+    let (live, queue, kept) = {
+        let mut s = state();
+        let Some(live) = s.live.take() else { return };
         LIVE.store(false, Release);
         ON.store(false, Relaxed);
         LAST_SHOWN.store(1, Relaxed);
         s.presenting = false;
+        (live, s.queue.take(), std::mem::take(&mut s.kept))
+    };
+    // The queue is drained with no lock held (`docs/agents/concurrency.md`); `live` is out of
+    // `STATE`, so no other call reaches the context meanwhile.
+    let idle = queue.as_ref().is_none_or(|q| drained(q, DRAIN_WAIT_MS));
+    if idle {
+        // SAFETY: caller dropped the proxy swapchain COM reference before calling this, and the
+        // queue it presented on has finished every submission that could use the context.
+        let _ = unsafe { (fg.destroy)(live.handle) };
+    } else {
+        tracing::warn!("XeSS-FG: its queue could not be drained; the context is kept and no swap chain is made again");
+        let mut s = state();
+        s.refused = true;
+        s.refused_reason = Some("its queue could not be drained before the context was destroyed".into());
+        // (the context is leaked on purpose: destroying it under GPU work is worse)
+    }
+    retire_all_kept(kept, crate::host::retire);
+}
+
+/// How long the queue is given to finish before the context is destroyed.
+const DRAIN_WAIT_MS: u32 = 10_000;
+
+/// Whether every submission on `queue` so far has finished, waiting up to `wait_ms`.
+fn drained(queue: &ID3D12CommandQueue, wait_ms: u32) -> bool {
+    // SAFETY: a live queue; the fence and event are local and closed before returning.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        if queue.GetDevice(&mut device).is_err() {
+            return false;
+        }
+        let Some(device) = device else { return false };
+        let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+        let Ok(event) = CreateEventW(None, false, false, None) else { return false };
+        let armed = queue.Signal(&fence, 1).is_ok() && fence.SetEventOnCompletion(1, event).is_ok();
+        let waited = armed && WaitForSingleObject(event, wait_ms) == WAIT_OBJECT_0;
+        // A timed-out wait leaves the event armed on the fence: it is not closed, so the
+        // fence's late signal cannot hit a recycled handle.
+        if waited || !armed {
+            let _ = CloseHandle(event);
+        }
+        waited && landed(fence.GetCompletedValue())
+    }
+}
+
+fn landed(completed: u64) -> bool {
+    completed == 1
+}
+
+/// Keeps `keep` among the last [`MAX_KEPT`]; the one pushed out is retired by `retire_fn`.
+fn keep_tagged_copy<T>(kept: &mut VecDeque<T>, keep: T, retire_fn: impl FnOnce(T)) {
+    kept.push_back(keep);
+    if kept.len() > MAX_KEPT
+        && let Some(old) = kept.pop_front()
+    {
+        retire_fn(old);
+    }
+}
+
+fn retire_all_kept<T>(kept: VecDeque<T>, retire_fn: impl FnOnce(VecDeque<T>)) {
+    if !kept.is_empty() {
+        retire_fn(kept);
     }
 }
 
@@ -709,7 +814,7 @@ pub(crate) fn before_present(copy: &HostList, reflex_frame: u64) {
         .replace(Instant::now())
         .map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
     let mismatch = s.mismatch;
-    let State { xell, live, present_id, slept, presenting, used_reflex, .. } = &mut *s;
+    let State { xell, live, present_id, slept, presenting, used_reflex, kept, .. } = &mut *s;
     let Some(live) = live.as_mut() else { return };
     let xell = *xell;
     let id = if reflex_frame != 0 {
@@ -738,7 +843,7 @@ pub(crate) fn before_present(copy: &HostList, reflex_frame: u64) {
     };
     let count = interpolated(count_asked, live.max);
     let on = match (fresh, count) {
-        (Some(inputs), Some(_)) if !mismatch => match tag(fg, live.handle, copy, id, inputs, frame_ms) {
+        (Some(inputs), Some(_)) if !mismatch => match tag(fg, live.handle, copy, id, inputs, frame_ms, kept) {
             Ok(()) => true,
             Err(why) => {
                 FAILED.fetch_add(1, Relaxed);
@@ -787,6 +892,7 @@ fn tag(
     id: u32,
     inputs: crate::dlssfg::ForStreamline,
     frame_ms: f32,
+    kept: &mut VecDeque<Kept>,
 ) -> Result<(), String> {
     if inputs.render != inputs.vectors_size {
         return Err(format!(
@@ -829,8 +935,10 @@ fn tag(
     if !abi::ok(code) {
         return Err(format!("xefgSwapChainTagFrameConstants: {} ({code})", abi::result_name(code)));
     }
-    // Keep the depth/MV copy textures alive until this present command list finishes on GPU.
-    copy.hold(inputs.keep);
+    // Keep the depth/MV copies alive past this present list: the pool that made them reuses a
+    // copy nobody holds, and XeSS-FG may still read one after the list ran. The oldest kept
+    // goes through `host::retire`, which frees it once every submission now running is done.
+    keep_tagged_copy(kept, inputs.keep, crate::host::retire);
     once!(
         info,
         render = ?inputs.render,
@@ -930,6 +1038,14 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_change_threshold_outside_its_range_is_not_used() {
+        for (text, want) in [("0.85", Some(0.85)), (" 0 ", Some(0.0)), ("1", Some(1.0)), ("1.1", None), ("-0.1", None), ("NaN", None), ("", None)] {
+            assert_eq!(parse_scene_change(Some(text)), want, "{text:?}");
+        }
+        assert_eq!(parse_scene_change(None), None);
+    }
+
+    #[test]
     fn flags_and_interpolated_clamp() {
         assert_eq!(init_flags(true, false, false), abi::INIT_INVERTED_DEPTH);
         assert_eq!(
@@ -946,6 +1062,38 @@ mod tests {
         assert_eq!(interpolated(3, 1), Some(1));
     }
 
+    #[test]
+    fn kept_copies_are_bounded_and_the_overflow_and_the_rest_are_retired_not_dropped() {
+        use std::sync::Arc;
+        let pool = Arc::new(7u64);
+        let mut kept: VecDeque<Arc<u64>> = VecDeque::new();
+        let mut retired: Vec<Arc<u64>> = Vec::new();
+        keep_tagged_copy(&mut kept, pool.clone(), |old| retired.push(old));
+        assert_eq!(Arc::strong_count(&pool), 2);
+        for n in 1u64..=2 {
+            keep_tagged_copy(&mut kept, Arc::new(n), |old| retired.push(old));
+        }
+        assert_eq!(kept.len(), MAX_KEPT);
+        // The first copy was pushed out and handed to the retire function, still alive.
+        assert_eq!(retired.len(), 1);
+        assert_eq!(Arc::strong_count(&pool), 2);
+        retired.clear();
+        assert_eq!(Arc::strong_count(&pool), 1);
+
+        let mut batches: Vec<VecDeque<Arc<u64>>> = Vec::new();
+        retire_all_kept(kept, |all| batches.push(all));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), MAX_KEPT);
+        let mut none = Vec::new();
+        retire_all_kept(VecDeque::<u8>::new(), |all| none.push(all));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn only_the_signalled_value_counts_as_drained() {
+        assert!(landed(1));
+        assert!(!landed(0));
+    }
     #[test]
     fn left_handed_projection_and_view_matrices() {
         let inv = projection_matrix(0.15, 10000.0, 1.0, 16.0 / 9.0, true);

@@ -3,6 +3,9 @@
 //! - `auto`: `log2(render/display) - 1.0` while an upscaler is active
 //! - `auto-soft`: `log2(render/display)` (Intel XeSS / AMD FSR formula)
 //! - `<float>`: fixed bias offset
+//!
+//! Also the anisotropy of the same samplers ([`ask_aniso16`]). The static
+//! samplers of the title's shaders are part of the pipelines and keep the title's.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -18,6 +21,25 @@ const MAX_OFFSET: f32 = 16.0;
 
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
+
+/// What [`ask_aniso16`] was given last.
+static ANISO_16: AtomicBool = AtomicBool::new(true);
+
+/// Chooses whether the samplers the title makes while it runs filter at 16x where they
+/// filter anisotropically (the default), or at the title's own level. Read at each
+/// sampler's making, so it counts from the start of the title.
+pub fn ask_aniso16(on: bool) {
+    ANISO_16.store(on, Relaxed);
+}
+
+/// `desc` at 16x where it filters anisotropically, with linear or point mips, and
+/// neither compares nor takes a minimum or maximum. Others stay the title's.
+fn at_16x(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if desc.Filter == D3D12_FILTER_ANISOTROPIC || desc.Filter == D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT {
+        desc.MaxAnisotropy = 16;
+    }
+    desc
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
@@ -166,6 +188,7 @@ pub(crate) fn adjust_console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_
 }
 
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = if ANISO_16.load(Relaxed) { at_16x(desc) } else { desc };
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -207,6 +230,21 @@ mod tests {
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
         crate::sampler::console(&w, false)
+    }
+
+    #[test]
+    fn only_anisotropic_samplers_are_raised_to_16x() {
+        for ratio in [2, 4, 8, 16] {
+            let own = desc(|w| (w[1], w[2], w[13]) = (3, 3, ratio));
+            let raised = at_16x(own);
+            assert_eq!(raised.MaxAnisotropy, 16);
+            assert_eq!((raised.Filter, raised.MipLODBias), (own.Filter, own.MipLODBias));
+        }
+        // Linear, point, a comparison and a minimum.
+        assert_eq!(at_16x(desc(|_| ())).MaxAnisotropy, 1);
+        assert_eq!(at_16x(desc(|w| (w[1], w[2]) = (0, 0))).MaxAnisotropy, 1);
+        assert_eq!(at_16x(desc(|w| (w[1], w[2], w[13], w[16]) = (3, 3, 4, 4))).MaxAnisotropy, 4);
+        assert_eq!(at_16x(desc(|w| (w[1], w[2], w[13], w[5]) = (3, 3, 4, 1))).MaxAnisotropy, 4);
     }
 
     #[test]

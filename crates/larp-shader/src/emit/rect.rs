@@ -51,7 +51,7 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
+            Some(part) => super::host_signature(part.data),
             None => Ok(Vec::new()),
         }
     };
@@ -212,11 +212,8 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
         for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
-            };
+            let comp = s.outputs[id].comp;
+            let name = format!("storeOutput{}", s.io_type(comp).0);
             for (col, values) in columns.iter().enumerate() {
                 let args = [
                     s.m.i32(id as u32),
@@ -224,7 +221,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                     s.m.i8(col as u8),
                     values[vertex],
                 ];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+                s.op(b, &name, Attr::NoUnwind, s.t.void, 5, &args);
             }
         }
         if let Some((id, n)) = number {
@@ -243,11 +240,9 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = if s.inputs[id].comp == 9 {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
-    };
+    let comp = s.inputs[id].comp;
+    let (suffix, ty) = s.io_type(comp);
+    let name = format!("loadInput{suffix}");
     let args = [
         s.m.i32(id as u32),
         s.m.i32(0),
@@ -255,7 +250,7 @@ fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
         s.m.i32(vertex),
     ];
     let entry = s.entry;
-    s.op(entry, name, Attr::ReadNone, ty, 4, &args)
+    s.op(entry, &name, Attr::ReadNone, ty, 4, &args)
 }
 
 /// Two floats are equal.

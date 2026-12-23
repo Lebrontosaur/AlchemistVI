@@ -33,6 +33,8 @@ pub(crate) enum Metric {
     SubFlushUs,
     SubSnapshotsUs,
     SubUploadsUs,
+    /// `Host::texture_send`: mip handles' copies, texture events, their slots.
+    SubTexturesUs,
     SubCardBeforeUs,
     SubExecuteUs,
     SubAfterUs,
@@ -84,6 +86,12 @@ pub(crate) enum Metric {
     ListsSkippedEmpty,
     ListsBarrierOnly,
     ListsBarrierSaved,
+    // `Host::mips_send`, inside `SubTexturesUs`: operations, finding or making their
+    // textures, slots made again for them.
+    MipsOps,
+    MipsTexturesUs,
+    MipsSlots,
+    MipsSlotsUs,
     QueueWaitGfxTitle,
     QueueWaitGfxShared,
     QueueWaitGfxSend,
@@ -610,12 +618,13 @@ fn emit_report(
     let sub_flush = us_ms(SubFlushUs);
     let sub_snap = us_ms(SubSnapshotsUs);
     let sub_uploads = us_ms(SubUploadsUs);
+    let sub_textures = us_ms(SubTexturesUs);
     let sub_card_before = us_ms(SubCardBeforeUs);
     let sub_exec = us_ms(SubExecuteUs);
     let sub_after = us_ms(SubAfterUs);
     let sub_sync = us_ms(SubSyncUs);
     let sub_total = sub_lock + sub_plan + sub_blocked + sub_sweep + sub_begin + sub_ask + sub_steps
-        + sub_preludes + sub_flush + sub_snap + sub_uploads + sub_card_before + sub_exec + sub_after + sub_sync;
+        + sub_preludes + sub_flush + sub_snap + sub_uploads + sub_textures + sub_card_before + sub_exec + sub_after + sub_sync;
 
     let q_call = us_ms(QueueCallUs);
     let join = us_ms(JoinUs);
@@ -670,7 +679,15 @@ fn emit_report(
     let _ = writeln!(out, "[CPU SUBMIT & ENGINE (ms/frame)]");
     let _ = writeln!(
         out,
-        "  submit_stages  {sub_total:5.1} ms  (prep={prep_ms:.1} | lock={sub_lock:.1} plan={sub_plan:.1} blk={sub_blocked:.1} swp={sub_sweep:.1} beg={sub_begin:.1} watch={sub_ask:.1} steps={sub_steps:.1} prel={sub_preludes:.1} flush={sub_flush:.1} snap={sub_snap:.1} up={sub_uploads:.1} cb={sub_card_before:.1} exec={sub_exec:.1} after={sub_after:.1} sync={sub_sync:.1})"
+        "  submit_stages  {sub_total:5.1} ms  (prep={prep_ms:.1} | lock={sub_lock:.1} plan={sub_plan:.1} blk={sub_blocked:.1} swp={sub_sweep:.1} beg={sub_begin:.1} watch={sub_ask:.1} steps={sub_steps:.1} prel={sub_preludes:.1} flush={sub_flush:.1} snap={sub_snap:.1} up={sub_uploads:.1} tex={sub_textures:.1} cb={sub_card_before:.1} exec={sub_exec:.1} after={sub_after:.1} sync={sub_sync:.1})"
+    );
+    let _ = writeln!(
+        out,
+        "  mips (in tex)  ops={:.0} | textures={:.1} ms | slots={:.0} in {:.1} ms",
+        cnt(MipsOps),
+        us_ms(MipsTexturesUs),
+        cnt(MipsSlots),
+        us_ms(MipsSlotsUs),
     );
     let _ = writeln!(
         out,

@@ -102,6 +102,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         bary_approx: false,
         bary_emulate: false,
         host_doubles: true,
+        host_native_16bit: false,
         arc: [0; 5],
         extra_switches: &EMPTY_SWITCHES,
     }

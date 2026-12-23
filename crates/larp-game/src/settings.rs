@@ -64,6 +64,14 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Whether reflections are traced on the full grid at every quality level, as the
+    /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
+    FullReflections,
+    /// Missing free-roam rain put back (`apps/larp`, `rain`): 0 off, 1 on; default is on.
+    RainFix,
+    /// Whether the samplers the title makes while it runs filter at 16x where they filter
+    /// anisotropically (`larp_gpu::ask_aniso16`): 0 the title's own level, 1 16x; default is on.
+    AnisotropicFiltering,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -130,6 +138,9 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FullReflections => Some("off"),
+            Target::RainFix => Some("on"),
+            Target::AnisotropicFiltering => Some("on"),
             Target::Weather => Some("game"),
             Target::FpViewCycle => Some("on"),
             Target::FpPerContext => Some("on"),
@@ -159,6 +170,9 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FullReflections
+            | Target::RainFix
+            | Target::AnisotropicFiltering
             | Target::Weather
             | Target::FpViewCycle
             | Target::FpPerContext
@@ -757,6 +771,36 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_WEATHER"),
     },
     Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix",
+        about: "Puts back rain missing while roaming freely. Missions and cutscenes keep their own rain. Game build 1.0.2.1 only.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RAIN_FIX"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("it is read once, before the title starts"),
+        env: Some("LARP_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Keeps roads, floors and walls sharp when seen at a low angle. Only textures the title already filters this way are raised. Off uses the title's own, lower levels.",
+        target: Target::AnisotropicFiltering,
+        choices: SWITCH,
+        when: When::Start("it is read once, before the title starts"),
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -897,6 +941,7 @@ pub const SETTINGS: &[Setting] = &[
     picture("texture_upgrades_a_frame", "Texture upgrades a frame", "How many streamed texture detail levels the title upgrades each frame. Higher lets the streamer work through detail sooner and uses more card memory and GPU time; lower uses less.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -947,6 +992,16 @@ mod picture_effect_tests {
 
     fn option(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn particle_lighting_quality_is_offered_at_the_title_offset() {
+        let s = option("particle_lighting_quality");
+        assert!(matches!(s.target, Target::Field { at: 0x578, kind: Kind::I32 }));
+        assert!(matches!(s.when, When::Reset));
+        let names: Vec<&str> = s.choices.iter().map(|c| c.text).collect();
+        let base: Vec<&str> = option("particle_quality").choices.iter().map(|c| c.text).collect();
+        assert_eq!(names, base);
     }
 
     #[test]

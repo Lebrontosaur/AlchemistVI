@@ -58,11 +58,9 @@
 //! own function follow `sov87/larp-weather-fix` (GPL-3.0-or-later), which
 //! maxdoorman ported in PR 3715. See `docs/weather.md`.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-
-use larp_loader::callhook::{self, Regs};
 
 /// Whether the fix is on where the settings file and `LARP_WEATHER_FIX`
 /// say nothing. Off: no run on a save that has the stuck weather is known
@@ -239,7 +237,9 @@ unsafe fn place(wanted: bool, blake3_hex: &str, base: usize, size: usize) -> u8 
         // SAFETY: the title's mapped code, its first bytes compared in
         // `checks` (whole instructions, position independent); no title
         // thread runs yet.
-        unsafe { callhook::hook_entry(base + WEATHER_UPDATE, &WEATHER_UPDATE_PROLOGUE, on_update) }
+        unsafe {
+            larp_loader::detour(base + WEATHER_UPDATE, &WEATHER_UPDATE_PROLOGUE, &[], update as *const () as usize, &UPDATE)
+        }
             .map_err(|e| format!("the weather update not hooked: {e}"))
     });
     match placed {
@@ -662,7 +662,28 @@ unsafe fn at<T: Copy>(rva: usize) -> T {
     unsafe { std::ptr::read_volatile((BASE.load(Relaxed) + rva) as *const T) }
 }
 
-unsafe extern "C" fn on_update(_regs: *mut Regs) {
+/// The title's weather update, as [`update`] calls it.
+static UPDATE: AtomicUsize = AtomicUsize::new(0);
+/// What else runs on the update's thread, just after it ([`after_update`]).
+static AFTER: OnceLock<fn()> = OnceLock::new();
+
+/// Has `run` called just after each of the title's weather updates, by this fix's hook: a
+/// function is hooked once. False when the hook is not placed (`run` needs its own) or taken.
+pub fn after_update(run: fn()) -> bool {
+    PLACED.load(Relaxed) == PLACED_YES && AFTER.set(run).is_ok()
+}
+
+extern "system" fn update() {
+    before_update();
+    // SAFETY: the detour stores the update's own code before the title runs; it takes nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(UPDATE.load(Relaxed)) };
+    original();
+    if let Some(after) = AFTER.get() {
+        after();
+    }
+}
+
+fn before_update() {
     if !on() {
         return;
     }

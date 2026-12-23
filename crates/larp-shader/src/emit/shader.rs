@@ -629,6 +629,17 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// The suffix and DXIL type of the loads and stores of a signature element of component
+    /// type `comp` (2 i16, 3 u16, 8 f16, 9 f32, the others 32-bit integers).
+    pub fn io_type(&mut self, comp: u8) -> (&'static str, Ty) {
+        match comp {
+            8 => (".f16", self.m.half()),
+            2 | 3 => (".i16", self.m.int(16)),
+            9 => (".f32", self.t.f32),
+            _ => (".i32", self.t.i32),
+        }
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
         let bind = [
@@ -985,10 +996,26 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            let passes = if super::shader_d2() { passes | super::bitcode::opt::D2 } else { passes };
             let is_compute = self.threads.is_some() && self.mesh.is_none();
             let is_mesh = self.mesh.is_some();
             let is_pixel = self.pixel;
-            self.m.optimise_for_stage(passes, is_compute, is_mesh, is_pixel);
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute,
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                min_wave: super::host_min_wave(),
+                // As lmb: the whole allocation, so the loop-exchange rewrite stays off.
+                title_lds_dwords: self.lds_dwords,
+                is_mesh,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with_context(passes, is_compute, is_mesh, is_pixel, ctx);
+            // Fast-skip branches (`opt/guarded.rs`), once the module is otherwise final.
+            if (is_compute || is_pixel) && !is_mesh && self.geometry.is_none() {
+                self.m.guard_material_work(is_pixel);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1250,6 +1277,18 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        // A 16-bit signature element is a native 16-bit type of the module whatever its
+        // instructions use.
+        let sig_16bit = graphics
+            && self
+                .inputs
+                .iter()
+                .chain(&self.outputs)
+                .chain(&self.prims)
+                .any(|e| e.is_16bit());
+        if sig_16bit {
+            self.flags |= flags::NATIVE_16BIT;
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -1338,7 +1377,7 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
-        let bitcode = self.m.write();
+        let bitcode = self.m.write_with(sig_16bit || self.m.uses_16bit());
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1370,7 +1409,8 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
-        if self.flags & flags::NATIVE_16BIT != 0 {
+        // Only for 16-bit operations: a 16-bit signature element alone sets the shader flag.
+        if self.flags & flags::NATIVE_16BIT != 0 && self.flags & flags::LOW_PRECISION != 0 {
             features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {

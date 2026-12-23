@@ -1,5 +1,6 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the user owns the add-ons named in
+//! `LARP_OWNED` and no others; what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,18 +142,43 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The store ids in `LARP_OWNED` (separated by commas): the add-ons the user
+/// owns on their console account. An entry that is not a plain id, such as a
+/// pattern, names nothing.
+fn owned_ids_from(asked: Option<&str>) -> Vec<String> {
+    asked
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| owned_ids_from(std::env::var("LARP_OWNED").ok().as_deref()))
+}
+/// Only an id listed whole is owned.
+fn durable_owned(id: &str, owned: &[String]) -> bool {
+    owned.iter().any(|o| o.eq_ignore_ascii_case(id))
+}
+/// A durable's licence is valid when the user owns it ([`owned_ids`]).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let id = text(store_id).unwrap_or_default();
+    let owned = durable_owned(&id, owned_ids());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&id) {
+        tracing::info!(store_id = %id, owned, "store: the title asked for an add-on's licence (said once an add-on)");
+        said.push(id);
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -479,5 +505,18 @@ mod tests {
         assert!(!out.is_trial);
         assert_eq!(out._pad0, [0; 2]);
         assert_eq!(out._pad1, [0; 4]);
+    }
+
+    #[test]
+    fn only_add_ons_listed_whole_are_owned() {
+        assert!(owned_ids_from(None).is_empty());
+        assert!(owned_ids_from(Some(" , ,, ")).is_empty());
+        assert!(owned_ids_from(Some("*,9ZZ*")).is_empty());
+        let owned = owned_ids_from(Some(" 9zztestaddon ,9YYTESTPACK1"));
+        assert!(durable_owned("9ZZTESTADDON", &owned));
+        assert!(durable_owned("9yytestpack1", &owned));
+        for refused in ["9XXOTHERADD1", "9ZZTESTADDO", "9ZZTESTADDONX", "*", ""] {
+            assert!(!durable_owned(refused, &owned), "{refused:?}");
+        }
     }
 }

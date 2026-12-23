@@ -101,6 +101,8 @@ struct SettingsKeyInputs<'a> {
     bary_emulate: bool,
     /// Whether the host runs double-precision shader ops.
     host_doubles: bool,
+    /// Whether the host runs SM 6.2 native 16-bit shader ops (native `half` f16 ALU).
+    host_native_16bit: bool,
     arc: [u8; 5],
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
@@ -226,6 +228,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if !settings.host_doubles {
         hash_tagged(hash, b"opt", b"host_doubles", &[0]);
     }
+    if settings.host_native_16bit {
+        hash_tagged(hash, b"opt", b"host_native_16bit", &[1]);
+    }
     if settings.arc != [0; 5] {
         hash_tagged(hash, b"opt", b"arc", &settings.arc);
     }
@@ -292,6 +297,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         bary_approx: larp_shader::emit::bary_approx(),
         bary_emulate: larp_shader::emit::bary_emulate(),
         host_doubles: larp_shader::emit::host_doubles(),
+        host_native_16bit: larp_shader::emit::host_native_16bit(),
         // The wave unpinning, live quads, the NaN guard and the Intel compiler
         // workarounds, as this host takes them.
         arc: [

@@ -97,6 +97,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // ceiling. A texture is made with the same description at any ceiling,
     // so no pipeline's description or translation follows from it.
     "LARP_KEPT_MIPS_MB",
+    // How many of them stay while the card is past its target (`mips`
+    // `kept_floor`): as above.
+    "LARP_KEPT_FLOOR_MB",
+    // How many sharper texture levels the title admits a frame (`streamrate`):
+    // no pipeline's description or translation follows from it.
+    "LARP_STREAM_RATE",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -1186,6 +1192,8 @@ mod tests {
             ("LARP_FG_MIDFRAME", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_KEPT_FLOOR_MB", "192"),
+            ("LARP_STREAM_RATE", "0"),
             ("LARP_DESCRIPTOR_STRIPES", "0"),
             ("LARP_DESCRIPTOR_STRIPES", "1"),
             ("LARP_COPY_MEMO", "0"),

@@ -3933,6 +3933,109 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     };
 }
 
+/// `tex_mip_request_eligible_q` as it was, for [`stream_rate`].
+#[cfg(not(feature = "diagnostics"))]
+static MIP_ELIGIBLE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `tex_mip_request_eligible_q(class, slot, job, target, force)`
+/// (the fifth argument on the stack, passed on there; the result in al):
+/// under 30 frames a second, the title sees its job's two request counts
+/// scaled down (`larp_gpu::streamrate`), so it admits more sharper levels a
+/// frame. Only this call's stack copy changes; the add-entry call after it
+/// gets the real job.
+#[cfg(not(feature = "diagnostics"))]
+extern "system" fn mip_eligible_rate(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    let at = MIP_ELIGIBLE.load(Ordering::Acquire);
+    // SAFETY: the function as it was, stored by the detour.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(at) };
+    let local;
+    let job = if force as u8 == 0
+        && job != 0
+        && let Some(q) = larp_gpu::streamrate::scale()
+    {
+        // SAFETY: the title's job being filled, its three counters set
+        // (Vodka's #1296 checked the one call site and the leaf's reads).
+        local = unsafe { eligibility_job(job as *const u32, |n| larp_gpu::streamrate::count(q, n)) };
+        local.as_ptr() as u64
+    } else {
+        job
+    };
+    original(class, slot, job, target, force)
+}
+
+/// # Safety
+/// The three counters of the job being filled are readable by the caller.
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns the three counters.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
+}
+
+/// Places [`mip_eligible_rate`] in the image at `base`, if it is a build we
+/// have the streamer's addresses for. `LARP_STREAM_RATE=0`: the title's own
+/// limit. Call before the title runs.
+#[cfg(not(feature = "diagnostics"))]
+pub fn stream_rate(blake3_hex: &str, base: usize) {
+    if !larp_gpu::streamrate::wanted(std::env::var("LARP_STREAM_RATE").ok().as_deref()) {
+        tracing::info!("texture streaming: the title's own per-frame limit (LARP_STREAM_RATE=0)");
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::warn!("texture streaming: no hook for this build; the title's own per-frame limit");
+        return;
+    };
+    let f = &m.eligible;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            mip_eligible_rate as *const () as usize,
+            &MIP_ELIGIBLE,
+        )
+    } {
+        Ok(()) => {
+            larp_gpu::streamrate::enable();
+            tracing::info!(
+                "texture streaming: under 30 fps the title's per-frame limit grows with the frame time, up to 4 times, at title+{:#x} (LARP_STREAM_RATE=0: off)",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!(
+            "texture streaming: the hook at title+{:#x} was not placed: {e}; the title's own limit",
+            f.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

@@ -568,7 +568,10 @@ pub(crate) struct Twin {
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Only a depth-plane UAV requests storage. Cache a failed allocation too.
+    plane: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
+    /// Present for split formats even before the first depth-plane UAV.
+    plane_desc: Option<ResourceDesc>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -576,6 +579,55 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// Barrier recording and memory accounting must never allocate a plane.
+    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.get().and_then(Option::as_ref)
+    }
+
+    fn plane_or_make(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let d = self.plane_desc?;
+        self.plane
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: `d` matches the host texture description layout created in `twin_texture`.
+                let made = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut texture,
+                    )
+                };
+                if let Err(e) = made {
+                    tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+                }
+                texture.map(|texture| {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+                    crate::residency::set_resource(
+                        &host.device,
+                        &texture,
+                        crate::residency::Priority::Critical,
+                    );
+                    crate::host::name(&texture, || {
+                        format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+                    });
+                    std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+                })
+            })
+            .as_ref()
+    }
 }
 
 impl Drop for Twin {
@@ -626,11 +678,10 @@ pub(crate) fn twin_plane_resource<'a>(
         return None;
     }
     let twin = twin_of(this)?;
+    let plane = twin.plane_or_make()?;
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    twin.plane.as_ref().map(|p| &p.texture)
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(&plane.texture)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -735,44 +786,19 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
-    } else {
-        None
-    };
+    // Storage is created lazily on first depth-plane UAV access (`plane_or_make`).
+    let plane_desc = stencil.then(|| {
+        let mut pd = d;
+        pd.format = if (118..=120).contains(&desc.format) { 53 } else { 39 };
+        pd
+    });
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
-        plane,
+        plane: std::sync::OnceLock::new(),
+        plane_desc,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -1576,6 +1602,50 @@ fn sub_atomic_bytes(counter: &std::sync::atomic::AtomicU64, bytes: u64) {
     );
 }
 
+/// Notes a use in `frame`; whether the texture is hot, with nothing to undo.
+///
+/// Sequentially consistent on both sides, against [`evict_idle`]: a use
+/// stamps and then reads the state, the eviction states itself and then
+/// reads the stamp. At least one of them sees the other, so a use never
+/// finds a texture hot that is then evicted.
+#[inline]
+fn stamp_use(state: &std::sync::atomic::AtomicU8, last_used: &std::sync::atomic::AtomicU64, frame: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if last_used.load(SeqCst) != frame {
+        last_used.store(frame, SeqCst);
+    }
+    state.load(SeqCst) == COLD_HOT
+}
+
+/// Evicts by `evict` a texture not used since `cutoff`: the state it had, or
+/// `None` where it stays as it was (used since, no longer `allowed`, or the
+/// host refused). With [`COLD_DEMOTE_OP`] held, which a use that finds the
+/// texture not hot waits for ([`stamp_use`]).
+fn evict_idle(
+    state: &std::sync::atomic::AtomicU8,
+    last_used: &std::sync::atomic::AtomicU64,
+    cutoff: u64,
+    allowed: impl FnOnce() -> bool,
+    evict: impl FnOnce() -> bool,
+) -> Option<u8> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let was = state.swap(COLD_EVICTED, SeqCst);
+    if was != COLD_EVICTED && last_used.load(SeqCst) <= cutoff && allowed() && evict() {
+        return Some(was);
+    }
+    state.store(was, SeqCst);
+    None
+}
+
+/// Has the host bring an evicted texture back by `resident`; where it
+/// refuses, once more after `relieve` made room. Whether it is back.
+fn bring_back(mut resident: impl FnMut() -> bool, relieve: impl FnOnce()) -> bool {
+    resident() || {
+        relieve();
+        resident()
+    }
+}
+
 fn vram_evict_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1670,11 +1740,13 @@ pub(crate) fn demote_cold_textures() -> usize {
         let st = t.cold_state.load(Acquire);
         let lu = t.last_used.load(Acquire);
         if st != COLD_EVICTED && t.can_hard_evict() && lu <= evict_cutoff {
-            if crate::residency::evict_pageable(&host.device, pageable) == crate::residency::ApplyStatus::Applied {
-                if st == COLD_DEMOTED {
+            let evict = || {
+                crate::residency::evict_pageable(&host.device, pageable) == crate::residency::ApplyStatus::Applied
+            };
+            if let Some(was) = evict_idle(&t.cold_state, &t.last_used, evict_cutoff, || t.can_hard_evict(), evict) {
+                if was == COLD_DEMOTED {
                     sub_atomic_bytes(&COLD_DEMOTED_BYTES, t.bytes);
                 }
-                t.cold_state.store(COLD_EVICTED, Release);
                 COLD_EVICTED_BYTES.fetch_add(t.bytes, Relaxed);
                 acted += 1;
             }
@@ -2181,7 +2253,8 @@ pub(crate) fn host_waits(this: This) -> bool {
 }
 
 /// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
+/// `make` says so. `None` for buffers, for textures the host refuses, and for
+/// this use of one it evicted and cannot bring back ([`HostTexture::touch`]).
 fn hosted(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -2273,8 +2346,8 @@ fn hosted(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
     }
     let out = made.clone();
     drop(made);
-    if make && let Some(h) = out.as_ref() {
-        h.touch();
+    if make && out.as_ref().is_some_and(|h| !h.touch()) {
+        return None;
     }
     out
 }
@@ -2456,7 +2529,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -2500,7 +2573,7 @@ pub(crate) fn census() -> Census {
             .host
             .twin
             .get()
-            .and_then(|t| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|t| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(
@@ -2623,27 +2696,43 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).all_non_shader_readable()
     }
 
+    /// Notes a use and undoes what was done to the texture while it was idle.
+    /// False if it is evicted and the host cannot bring it back: the GPU must
+    /// not be given it (a read of it would remove the device). It stays
+    /// evicted, and the next use asks again.
     #[inline]
-    fn touch(&self) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-        if self.base_priority == u8::MAX {
-            return;
+    #[must_use]
+    fn touch(&self) -> bool {
+        if self.base_priority == u8::MAX || stamp_use(&self.cold_state, &self.last_used, crate::frame::current()) {
+            return true;
         }
-        let frame = crate::frame::current();
-        if self.last_used.load(Relaxed) != frame {
-            self.last_used.store(frame, Release);
-        }
-        if self.cold_state.load(Acquire) == COLD_HOT {
-            return;
-        }
+        self.warm()
+    }
+
+    #[cold]
+    fn warm(&self) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Release};
         let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
         let st = self.cold_state.load(Acquire);
         if st == COLD_HOT {
-            return;
+            return true;
         }
         if let (Some(host), Some(pageable)) = (crate::host::host_if_initialized(), self.cold_pageable.as_ref()) {
             if st == COLD_EVICTED {
-                crate::residency::make_resident_pageable(&host.device, pageable);
+                let resident = || {
+                    crate::residency::make_resident_pageable(&host.device, pageable) == crate::residency::ApplyStatus::Applied
+                };
+                let relieve = || {
+                    crate::heaps::drain_empty_card_heaps(0);
+                };
+                if !bring_back(resident, relieve) {
+                    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if count.is_power_of_two() {
+                        tracing::warn!(count, bytes = self.bytes, "an evicted texture could not be brought back to the card: left out of this use");
+                    }
+                    return false;
+                }
             } else {
                 let prio = match self.base_priority {
                     2 => crate::residency::Priority::Critical,
@@ -2659,6 +2748,7 @@ impl HostTexture {
         } else {
             sub_atomic_bytes(&COLD_DEMOTED_BYTES, self.bytes);
         }
+        true
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -3038,7 +3128,23 @@ fn host_texture(
     let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
     let in_heap = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // One the emulated 64-bit typed atomics work on is made through Intel's
+    // extension: committed, in the legacy state of its layout, without a cast
+    // list (its views in other formats are copied into).
+    let emulated = crate::igdext::needs_emulated_atomic64(d.format, d.flags, d.sample_count)
+        .then(|| {
+            let Some(legacy) = crate::igdext::legacy_state_of_layout(state) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(layout = state, desc = ?d, "64-bit atomics on typed resources: a texture's first layout has no legacy state; made as before (said once)");
+                });
+                return None;
+            };
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+            host.intel_ext()?.emulated_atomic64_texture(&plain, legacy, clear)
+        })
+        .flatten();
+    let in_pool = if emulated.is_none() && at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -3159,7 +3265,13 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    let mut made = match emulated {
+        Some(t) => {
+            casts.clear();
+            Ok(Some(t))
+        }
+        None => make(&casts),
+    };
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -3346,14 +3458,22 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
-                    if objects.is_empty() {
-                        addressed.remove(&(at as u64));
-                        object_changed(at as u64);
+                let mut last = false;
+                {
+                    let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(objects) = addressed.get_mut(&(at as u64)) {
+                        let this = std::ptr::from_ref::<Resource>(self) as usize;
+                        objects.retain(|&o| o != this);
+                        if objects.is_empty() {
+                            addressed.remove(&(at as u64));
+                            last = true;
+                        }
                     }
+                }
+                if last {
+                    object_changed(at as u64);
+                    // With no table lock held: the placed views' host copies.
+                    evict_placed_hosts(at as u64);
                 }
             }
         }
@@ -3397,6 +3517,7 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -3894,6 +4015,55 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
+}
+
+/// Whether the host copies of the textures made for placed views at an
+/// address are let go when the title releases its last texture object there
+/// (`LARP_PLACED_DROP_EVICT`, on by default; `0` keeps them for the run).
+fn drop_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_PLACED_DROP_EVICT").unwrap_or(true);
+        tracing::info!(on, "placed texture views: host copies leave with the last texture object at their address (LARP_PLACED_DROP_EVICT)");
+        on
+    })
+}
+
+/// The title released the last texture object it had created at `address`
+/// ([`ADDRESSED`]): the host copies of the textures made for placed views
+/// there ([`texture_at`]) are let go, which a view of that memory made again
+/// would otherwise never do (those textures are kept for the run, and each
+/// holds the card memory of its host copy). Only the host copy goes: the
+/// resource objects stay in [`PLACED_TEXTURES`], so every pointer to one
+/// stays valid, and a later use of one makes its copy again ([`hosted`]) from
+/// whatever lies at the address then. A submission or staged view that still
+/// names a copy holds its own `Arc` of it; the copy is retired
+/// ([`crate::host::retire`]) behind the submissions that may use it, and
+/// freed when the last of them lets it go. Staged views of the address are
+/// made again at their next use ([`object_changed`]).
+fn evict_placed_hosts(address: u64) {
+    if !drop_evict() {
+        return;
+    }
+    // Kept for the run, so the objects outlive this call; the table's lock is
+    // let go before any object's own (the order of `texture_at_table`).
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, &p)| p)
+        .collect();
+    let mut evicted = false;
+    for p in placed {
+        let taken = resource(p as This).host.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(copy) = taken {
+            evicted = true;
+            crate::host::retire(copy);
+        }
+    }
+    if evicted {
+        object_changed(address);
+    }
 }
 
 /// A host texture for a texture the title placed in memory, with the
@@ -5601,6 +5771,149 @@ mod copyable_footprints_tests {
                     "fmt={fmt} sub={i} row_size"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod placed_drop_evict_tests {
+    use super::*;
+
+    fn words() -> [u32; 14] {
+        let d = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let mut out = [0u32; 14];
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+        out
+    }
+
+    /// A texture object of the title's at `at`, as `create_at_address` registers one.
+    fn anchor(at: u64) -> Box<Resource> {
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        // SAFETY: the same description as `words`.
+        let desc = unsafe { words().as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let object = new_resource(desc, heap, 0, Backing::Address(at as *mut u8), 0, std::ptr::null(), &[]);
+        ADDRESSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(at)
+            .or_default()
+            .push(std::ptr::from_ref::<Resource>(&object) as usize);
+        object
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn the_last_object_released_at_an_address_lets_go_of_the_placed_views_host_copies() {
+        assert!(drop_evict(), "on unless LARP_PLACED_DROP_EVICT=0");
+        let memory = Box::new([0u8; 4096]);
+        let at = memory.as_ptr() as u64;
+        let placed = texture_at_table(at, &placed_desc_key(&words())).expect("a texture for placed views");
+        let made = || resource(placed).host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let (first, second) = (anchor(at), anchor(at));
+        let copy = host_side(placed).expect("a host copy").0;
+        assert!(made());
+        drop(first);
+        assert!(made(), "another object of the title still lies at the address");
+        drop(second);
+        assert!(!made(), "the last object's release lets go of the copy");
+        // A submission or view that held the copy keeps it until it lets go.
+        assert!(copy.bytes > 0);
+        drop(copy);
+        // The object itself stays; a later use makes the copy again.
+        assert!(host_side(placed).is_some());
+        assert!(made());
+    }
+}
+
+#[cfg(test)]
+mod cold_eviction_tests {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
+
+    use super::*;
+
+    #[test]
+    fn only_an_idle_texture_the_host_evicts_is_marked_evicted() {
+        let evict = |was: u8, used: u64, allowed: bool, applied: bool| {
+            let state = AtomicU8::new(was);
+            let asked = Cell::new(false);
+            let got = evict_idle(&state, &AtomicU64::new(used), 10, || allowed, || {
+                asked.set(true);
+                applied
+            });
+            (got, state.load(SeqCst), asked.get())
+        };
+        assert_eq!(evict(COLD_HOT, 10, true, true), (Some(COLD_HOT), COLD_EVICTED, true));
+        assert_eq!(evict(COLD_DEMOTED, 10, true, true), (Some(COLD_DEMOTED), COLD_EVICTED, true));
+        // Used since, viewed since, evicted already: the host is not asked.
+        assert_eq!(evict(COLD_HOT, 11, true, true), (None, COLD_HOT, false));
+        assert_eq!(evict(COLD_DEMOTED, 10, false, true), (None, COLD_DEMOTED, false));
+        assert_eq!(evict(COLD_EVICTED, 10, true, true), (None, COLD_EVICTED, false));
+        // Refused by the host: as it was.
+        assert_eq!(evict(COLD_DEMOTED, 10, true, false), (None, COLD_DEMOTED, true));
+    }
+
+    #[test]
+    fn a_refused_return_is_asked_once_more_after_making_room() {
+        let run = |refusals: u32| {
+            let (asked, relieved) = (Cell::new(0), Cell::new(0));
+            let back = bring_back(
+                || {
+                    asked.set(asked.get() + 1);
+                    asked.get() > refusals
+                },
+                || relieved.set(relieved.get() + 1),
+            );
+            (back, asked.get(), relieved.get())
+        };
+        assert_eq!(run(0), (true, 1, 0));
+        assert_eq!(run(1), (true, 2, 1));
+        assert_eq!(run(2), (false, 2, 1));
+    }
+
+    #[test]
+    fn a_use_beside_an_eviction_never_leaves_the_texture_evicted() {
+        for round in 0..2_000u64 {
+            let (state, used, resident) = (AtomicU8::new(COLD_HOT), AtomicU64::new(0), AtomicBool::new(true));
+            let op = Mutex::new(());
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    let _op = op.lock().unwrap();
+                    evict_idle(&state, &used, 10, || true, || {
+                        resident.store(false, SeqCst);
+                        true
+                    });
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    if !stamp_use(&state, &used, 500) {
+                        let _op = op.lock().unwrap();
+                        if state.load(SeqCst) == COLD_EVICTED {
+                            resident.store(true, SeqCst);
+                            state.store(COLD_HOT, SeqCst);
+                        }
+                    }
+                    assert!(resident.load(SeqCst), "round {round}: used while evicted");
+                });
+            });
+            assert!(resident.load(SeqCst), "round {round}: evicted after its use");
+            assert_eq!(state.load(SeqCst), COLD_HOT);
         }
     }
 }

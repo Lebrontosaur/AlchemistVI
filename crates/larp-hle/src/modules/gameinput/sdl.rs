@@ -1,5 +1,8 @@
 //! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! does not see. Sony's own pads are left to the layer's HID reader
+//! (`super::playstation`), which alone sends them the title's trigger
+//! effects, light bar and haptics; they take the slots SDL's pads leave
+//! free. With `LARP_DUALSENSE=0` SDL reads them as it does any other pad.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -93,6 +96,19 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+];
+
+/// Hints that keep SDL off the pads `super::playstation` reads: two readers
+/// would give the title every press twice, and SDL's driver writes its own
+/// trigger and light bar state to the pad.
+const PLAYSTATION_TO_HID: [(&CStr, &CStr); 3] = [
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
+    // Without its drivers SDL still lists them through Windows' own APIs.
+    (
+        c"SDL_GAMECONTROLLER_IGNORE_DEVICES",
+        c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2",
+    ),
 ];
 
 type Gamepad = *mut c_void;
@@ -209,11 +225,14 @@ unsafe fn text(s: *const c_char) -> String {
 }
 
 /// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
-/// from a device name, or classify unrelated/unknown types as Nintendo.
+/// from a device name, or classify unrelated/unknown types.
 fn input_kind(gamepad_type: c_int) -> LastInput {
+    const PS3: c_int = 4;
+    const PS5: c_int = 6;
     const NINTENDO_SWITCH_PRO: c_int = 7;
     const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
     match gamepad_type {
+        PS3..=PS5 => LastInput::PlayStationPad,
         NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
         _ => LastInput::Pad,
     }
@@ -238,17 +257,29 @@ struct Shared {
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads, PlayStation pads over HID in the slots they leave
+/// free, the keyboard as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// This poll's pads, taken together at slot 0: a slot SDL takes must let
+    /// go of its HID pad before a lower free slot is offered it.
+    pads: [Option<Snapshot>; PADS],
+    playstation: Vec<(u64, PadState)>,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        if slot == 0 {
+            host::playstation_pads(&mut self.playstation);
+            self.pads = *lock(&self.shared.pads);
+            for (taken, _) in self.pads.iter().enumerate().filter(|(_, pad)| pad.is_some()) {
+                host::release_playstation(taken);
+            }
+        }
+        let Some(pad) = self.pads[slot] else {
             self.packets.gone(slot);
-            return None;
+            return host::playstation_pad(slot, &self.playstation);
         };
         self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
@@ -258,10 +289,14 @@ impl Source for Sdl {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Leaves the speeds for the thread, which owns SDL, or the HID reader.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            if !host::rumble_playstation(slot, low, high) {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            }
+        })
     }
 }
 
@@ -286,6 +321,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                pads: [None; PADS],
+                playstation: Vec::new(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -307,6 +344,15 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if super::playstation::mode() != super::playstation::Mode::Off {
+            for (name, value) in PLAYSTATION_TO_HID {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+            }
+            tracing::info!(
+                "host pads: PlayStation pads are left to the HID reader (adaptive triggers, light bar, haptics); \
+                 LARP_DUALSENSE=0 gives them to SDL"
+            );
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -638,12 +684,37 @@ mod tests {
     }
 
     #[test]
-    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+    fn sdl_is_kept_off_every_pad_the_hid_reader_opens() {
+        let (_, ignored) = PLAYSTATION_TO_HID[2];
+        let ignored: Vec<_> = ignored
+            .to_str()
+            .unwrap()
+            .split(',')
+            .map(|pad| {
+                let (vendor, product) = pad.split_once('/').unwrap();
+                let id = |s: &str| u16::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                (id(vendor), id(product))
+            })
+            .collect();
+        for product in 0..=u16::MAX {
+            assert_eq!(
+                ignored.contains(&(0x054C, product)),
+                super::super::playstation::Sony::of(0x054C, product).is_some(),
+                "054c:{product:04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompts_take_the_family_sdl_names_and_guess_none() {
         for kind in [7, 10] {
             assert_eq!(input_kind(kind), LastInput::NintendoPad);
         }
+        for kind in [4, 5, 6] {
+            assert_eq!(input_kind(kind), LastInput::PlayStationPad);
+        }
         // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
-        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+        for kind in [-1, 0, 1, 2, 3, 8, 9, 11, 12, 255, c_int::MAX] {
             assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
         }
     }

@@ -22,6 +22,9 @@
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
+//! Plain zlib requests from a file (destination of 16 KiB or more) are kept too,
+//! in segments of 256 MiB with their own least-recently-used cap ([`zlib`]).
+//!
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
@@ -38,6 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Rel
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+
+mod zlib;
 
 /// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
@@ -139,6 +144,8 @@ struct Store {
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    /// Plain-zlib results, by segment ([`zlib`]).
+    zindex: RwLock<zlib::Index>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -149,6 +156,7 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            zindex: RwLock::new(zlib::Index::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -269,6 +277,8 @@ struct Files {
     index: std::fs::File,
     data_end: u64,
     index_end: u64,
+    /// The plain-zlib segments' writer, once they are read.
+    zlib: Option<zlib::Writer>,
 }
 
 /// How far the data may grow and still leave [`KEEP_FREE`] on the drive,
@@ -329,6 +339,18 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    let mut files = load_bcpack(store, dir)?;
+    match zlib::load(store, dir) {
+        Ok(writer) => files.zlib = Some(writer),
+        Err(error) => {
+            zlib::disable();
+            tracing::warn!(dir = %dir.display(), %error, "dstorage store: the zlib segments cannot be read; plain zlib is not stored or served");
+        }
+    }
+    Ok(files)
+}
+
+fn load_bcpack(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -363,6 +385,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index,
             data_end: HEADER,
             index_end: HEADER,
+            zlib: None,
         });
     }
     let data_len = data.metadata()?.len();
@@ -426,6 +449,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         index,
         data_end,
         index_end,
+        zlib: None,
     })
 }
 
@@ -526,6 +550,10 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        if entry.key.is_plain_zlib() {
+            write_zlib(store, &mut files, &entry, &mut write_buf);
+            continue;
+        }
         let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
         if !room.allows(files.data_end, len, || crate::modules::storage::disk_free(&dir)) {
             if !FULL.swap(true, Relaxed) {
@@ -565,6 +593,39 @@ fn write(store: &Store, mut files: Files) {
     }
 }
 
+/// Appends a plain-zlib entry to its segments. A failed write turns the zlib
+/// store off for the run and leaves the BCPack one alone.
+fn write_zlib(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Vec<u8>) {
+    let Some(writer) = files.zlib.as_mut() else {
+        DROPPED.fetch_add(1, Relaxed);
+        return;
+    };
+    match writer.append(store, entry, write_buf) {
+        Ok(Some(WriteOutcome::Stored)) => {}
+        Ok(Some(WriteOutcome::Duplicate)) => {
+            DUPLICATES.fetch_add(1, Relaxed);
+        }
+        Ok(Some(WriteOutcome::Oversized)) => {
+            DROPPED.fetch_add(1, Relaxed);
+        }
+        Ok(Some(WriteOutcome::OverCap) | None) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: the drive is nearly full; no more plain zlib is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "dstorage store: a zlib segment write failed; plain zlib is not stored in this run");
+            zlib::disable();
+            files.zlib = None;
+        }
+    }
+}
+
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
@@ -583,6 +644,11 @@ impl FileId {
     /// The file's size in bytes.
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Its size and modification time.
+    pub(super) fn stamp(&self) -> (u64, u64) {
+        (self.size, self.time)
     }
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
@@ -615,6 +681,11 @@ impl Hash for Key {
 }
 
 impl Key {
+    /// Whether this is a request with zlib alone (the decoding bits are the last word).
+    fn is_plain_zlib(&self) -> bool {
+        u32::from_le_bytes(self.0[44..48].try_into().unwrap_or_default()) == ZLIB as u32
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -638,11 +709,16 @@ pub(crate) struct Wanted<'a> {
 }
 
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib), or a large plain zlib one ([`zlib`]), from a file the store can
+/// tell apart, while the store is open. Small plain zlib is not stored: a hit
+/// would read more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    let bcpack = request.options & BCPACK != 0;
+    let plain_zlib = !bcpack
+        && request.options & ZLIB != 0
+        && request.destination_size >= zlib::MIN_DESTINATION
+        && zlib::enabled();
+    if !bcpack && !plain_zlib {
         return None;
     }
     match STATE.load(Acquire) {
@@ -757,6 +833,9 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
+        if self.key.is_plain_zlib() {
+            return self.get_zlib(store, store.data.parent().unwrap_or(Path::new("")));
+        }
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
             return None;
@@ -823,7 +902,7 @@ impl Wanted<'_> {
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
-        if FULL.load(Relaxed) {
+        if FULL.load(Relaxed) && !self.key.is_plain_zlib() {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
@@ -888,7 +967,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -908,6 +987,11 @@ pub(crate) fn report() {
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
         take(&DIFFERENT),
+    );
+    let (evicted, total) = zlib::report_line();
+    tracing::debug!(
+        "dstorage store: plain zlib segments {:.2} GB, evicted {evicted} since the last line",
+        total as f64 / 1e9
     );
 }
 

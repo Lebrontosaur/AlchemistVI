@@ -54,7 +54,7 @@ if not exist "%LARP_DATA_DIR%"  mkdir "%LARP_DATA_DIR%"
 if not exist "%ROOT%\logs"      mkdir "%ROOT%\logs"
 
 rem --- Match run-a750-seeo.cmd shader/pipeline cache keys 1:1 ---
-set "LARP_HOST_FLOAT=63"
+set "LARP_HOST_FLOAT=59"
 set "LARP_INTEL_NO_BUF_CLAMP=1"
 set "LARP_SHADER_OPT_CONTIG=1"
 set "LARP_SHADER_OPT_PS=1"
@@ -67,6 +67,7 @@ set "LARP_LDS_WAVE_FENCE=1"
 set "LARP_COMMITTED_GUARD=1"
 set "LARP_TYPED_ATOMIC64=1"
 set "LARP_INTEL_MESH_SKIP=0"
+set "LARP_INTEL_DEPTH16_AS_32=1"
 set "LARP_OPT_UNIFIED_CS_ROOTSIG=1"
 set "LARP_OPT_UNIFIED_GFX_ROOTSIG=1"
 

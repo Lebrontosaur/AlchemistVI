@@ -615,6 +615,13 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
+/// Whether a stage is the distant windows' emissive pixel shader
+/// (`PS_DistantWindowEmissivesDeferred`), which reads arguments and instances
+/// written by the window culling dispatch before it.
+pub(crate) fn is_window_mask_stage(stage: &str, hash: &str) -> bool {
+    stage == "pixel" && hash == "a09dcf112c9345a7"
+}
+
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
@@ -1223,5 +1230,14 @@ mod tests {
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
             assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
         }
+    }
+
+    #[test]
+    fn only_the_distant_window_pixel_shader_needs_the_mask_wait() {
+        assert!(is_window_mask_stage("pixel", "a09dcf112c9345a7"));
+        assert!(!is_window_mask_stage("compute", "a09dcf112c9345a7"));
+        assert!(!is_window_mask_stage("vertex", "a09dcf112c9345a7"));
+        assert!(!is_window_mask_stage("pixel", "a09dcf112c9345a6"));
+        assert!(!is_window_mask_stage("pixel", ""));
     }
 }

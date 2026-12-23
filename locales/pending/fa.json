@@ -390,6 +390,8 @@
     "setting.nvapi_cvv.label": "حافظهٔ VRAM قابل‌دسترسی پردازنده با NVAPI (CVV)",
     "setting.object_detail_distance.about": "مقیاس فاصلهٔ نمایش جزئیات اشیا.",
     "setting.object_detail_distance.label": "فاصلهٔ جزئیات اشیا",
+    "setting.particle_lighting_quality.about": "کیفیت نورپردازی ذرات.",
+    "setting.particle_lighting_quality.label": "کیفیت نورپردازی ذرات",
     "setting.particle_quality.about": "کیفیت ذرات.",
     "setting.particle_quality.label": "کیفیت ذرات",
     "setting.people_props_texture_limit.about": "بیشترین کیفیت بافت وسایل همراه شخصیت‌ها.",

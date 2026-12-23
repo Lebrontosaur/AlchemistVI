@@ -25,7 +25,7 @@ fn packaged_executable_names_the_missing_built_shader() {
     let shaders = package.0.join("bin/shader-replace");
     fs::create_dir_all(&shaders).unwrap();
     let exe = package.0.join("bin/larp.exe");
-    fs::copy(env!("CARGO_BIN_EXE_larp"), &exe).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_AlchemistVI"), &exe).unwrap();
     let input = package.0.join("input");
     fs::create_dir(&input).unwrap();
 

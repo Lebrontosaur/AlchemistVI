@@ -21,7 +21,8 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`CUBE_ARRAYS`], [`STRIPPED_GONE`],
+//!   [`KEPT_ZERO_GUARDS`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -210,6 +211,27 @@ pub(super) fn current_no_lds_fence() -> bool {
     rule_of(current_hash()) == Some(Rule::NoLdsFence)
 }
 
+/// Programs whose quad permutations keep the lane-table form (`lower/quad_perm.rs`).
+const QUAD_PERM_TABLES: &[u64] = &[
+    0x291b_e4e5_0b12_72f1,
+    0x2da4_beb3_8650_9b77,
+    0x5d06_1e6a_ed59_c57d,
+    0x5dc3_b259_8662_2949,
+    0xa96b_b7e1_9625_fc8d,
+    0xc418_3d3c_bee2_8e8e,
+    0xc8a9_2fb8_6f31_447f,
+    0xdbdb_f362_9872_7135,
+    0xe4a9_f58e_3acf_cf7b,
+    0xf0c9_1b4d_2578_f5bf,
+    0xf656_e96a_62bb_116b,
+    0xffd9_788b_a9fe_c033,
+];
+
+/// Whether the program being emitted keeps the lane-table form of its quad permutations.
+pub(super) fn keep_quad_perm_tables() -> bool {
+    QUAD_PERM_TABLES.binary_search(&current_hash()).is_ok()
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -364,6 +386,23 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs with a sample of the console's 2D array dimension that reads a cube array, and the
+/// sample's byte offset: the code works out a face (`v_cubeid`) and adds 8 times the slice, and
+/// the title binds a cube array view (`lower`, `array_kind`). A handle of another shape than the
+/// view does not read it. What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Programs whose legacy multiplies keep their zero compares whatever `LARP_HOST_FLOAT` says
+/// (`bitcode/opt.rs`, `fold_taint_safe_legacy_mul`): that pass takes every value read from a
+/// buffer or a texture as finite, and an infinite one times zero is then NaN where the
+/// console has 0.
+const KEPT_ZERO_GUARDS: &[u64] = include!("by_hash/kept_zero_guards.rs");
+
+/// Whether the program being emitted on this thread is one of [`KEPT_ZERO_GUARDS`].
+pub(super) fn current_keeps_zero_guards() -> bool {
+    KEPT_ZERO_GUARDS.contains(&current_hash())
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -387,6 +426,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the sample.
+    pub cube_array_sample: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -420,6 +461,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -440,6 +482,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            cube_array_sample: None,
             uint_buffer: None,
         }) };
 }
@@ -784,7 +827,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, rounded_points, cube_array_sample, uint_buffer,
         } = l;
         tag(f, 4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -813,6 +856,11 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         // digests as a program on the other)
         if rounded_points {
             f.u64(10);
+        }
+        // (likewise)
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
         }
         any = true;
     }
@@ -930,6 +978,10 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if KEPT_ZERO_GUARDS.contains(&h) {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -992,6 +1044,12 @@ mod page_boundary_fixture;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quad_perm_tables_are_sorted_and_distinct() {
+        assert!(QUAD_PERM_TABLES.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(QUAD_PERM_TABLES.len(), 12);
+    }
+
     use super::*;
 
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
@@ -1057,7 +1115,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1071,7 +1129,9 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("KEPT_ZERO_GUARDS", KEPT_ZERO_GUARDS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1481,6 +1541,7 @@ mod tests {
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(KEPT_ZERO_GUARDS.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1503,6 +1564,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && KEPT_ZERO_GUARDS.contains(&h1) == KEPT_ZERO_GUARDS.contains(&h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
@@ -1574,6 +1636,28 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// A program keeps its zero guards only while it is the one being emitted.
+    #[test]
+    fn kept_zero_guards_follow_the_current_program() {
+        assert!(!KEPT_ZERO_GUARDS.is_empty());
+        for &h in KEPT_ZERO_GUARDS {
+            let _hash = enter_hash(h);
+            assert!(current_keeps_zero_guards(), "{h:016x}");
+        }
+        assert!(!current_keeps_zero_guards());
+    }
+
+    /// The six programs of the far lamps, and no other, sample a cube array.
+    #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            let on = Lowering { cube_array_sample: Some(offset), ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
     }
 }
 

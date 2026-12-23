@@ -16,6 +16,9 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("igdext", "Intel extension blob flags at creation on Windows; the blob's name does not follow from them"),
     ("mip_bias", "sampler LOD bias of descriptor-heap samplers, not PSO descriptions"),
     ("profiler", "runtime counters for the overlay"),
+    ("hairtables", "recording-time snapshot of the hair lookup tables' bytes, not PSO descriptions"),
+    ("cardmem", "runtime card-memory budget, pressure and trim, not PSO descriptions"),
+    ("rt_pool", "runtime prebuild-size memo and transient RT buffer spares, not PSO descriptions"),
     ("uavaccess", "runtime UAV access tracking for our barriers"),
     ("uavsync", "runtime UAV barriers between dispatches"),
     ("affinity", "runtime CPU placement of background pipeline workers"),
@@ -592,6 +595,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_bary_approx", "bary_approx"),
         ("set_bary_emulate", "bary_emulate"),
         ("set_host_doubles", "host_doubles"),
+        ("set_host_native_16bit", "host_native_16bit"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);

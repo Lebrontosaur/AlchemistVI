@@ -179,6 +179,27 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Read once by `apps/larp`, before the title starts.
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+/// The menu writes only the choice; the title's weather thread changes the game's memory.
+static RAIN_FIX: AtomicBool = AtomicBool::new(true);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Whether reflections are asked for at full detail at every quality level.
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Whether missing free-roam rain is put back.
+pub fn rain_fix() -> bool {
+    RAIN_FIX.load(Ordering::Relaxed)
+}
+
+/// Called once as the run starts, when the rain fix's hook is placed.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -409,7 +430,12 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::FpViewCycle | Target::FpPerContext => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv
+        | Target::FpViewCycle
+        | Target::FpPerContext
+        | Target::FullReflections
+        | Target::RainFix
+        | Target::AnisotropicFiltering => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -512,6 +538,9 @@ fn env_values(s: &Setting) -> String {
         | Target::FpViewCycle
         | Target::FpPerContext
         | Target::HdrOutput
+        | Target::FullReflections
+        | Target::RainFix
+        | Target::AnisotropicFiltering
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
@@ -560,6 +589,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::RainFix => RAIN_FIX.store(value != Some(0.0), Ordering::Relaxed),
+        Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::Weather => {
             crate::titlefix::set_weather(value == Some(1.0));
             crate::weather::set(Some(value == Some(2.0)));
@@ -632,10 +664,14 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => "not for this game build (1.0.2.1 only)".into(),
         Target::Weather if crate::weather::on() => crate::weather::status(),
         Target::Weather => crate::titlefix::weather_status(),
         Target::Language
         | Target::FirstPerson
+        | Target::FullReflections
+        | Target::RainFix
+        | Target::AnisotropicFiltering
         | Target::FpViewCycle
         | Target::FpPerContext
         | Target::Vignette
@@ -1352,6 +1388,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FpViewCycle
             | Target::FpPerContext
             | Target::FirstPerson
+            | Target::FullReflections
+            | Target::RainFix
+            | Target::AnisotropicFiltering
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -1409,6 +1448,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FpViewCycle
             | Target::FpPerContext
             | Target::FirstPerson
+            | Target::FullReflections
+            | Target::RainFix
+            | Target::AnisotropicFiltering
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares

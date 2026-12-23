@@ -136,6 +136,7 @@ pub mod sites;
 mod container;
 mod bary_gs;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -156,14 +157,15 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 use larp_core::wine::on_wine;
 
+pub(crate) use lower::native_f16;
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, bary_approx, bary_emulate, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS,
     barycentrics_emulated, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_barycentrics,
-    host_doubles, host_float_bits, host_is_intel, host_min_wave, host_nvidia, host_uses_wave32, intel_barrier_group_on,
+    host_doubles, host_float_bits, host_is_intel, host_native_16bit, host_min_wave, host_nvidia, host_uses_wave32, intel_barrier_group_on,
     intel_forms, intel_size_uniform_on, lds_wave_fence_on, nan_guard_on, ps_keep_waterfall_enabled,
-    set_emulate_barycentrics, set_host_amd, set_host_barycentrics, set_host_doubles, set_host_intel, set_host_max_wave,
+    set_emulate_barycentrics, set_host_amd, set_host_barycentrics, set_host_doubles, set_host_intel, set_host_max_wave, set_host_native_16bit,
     set_host_min_wave, set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, wave_unpin_on,
 };
 pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
@@ -308,6 +310,171 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether the exact D2 DXIL lifting passes (`BARRIER`, `LDSRANGE`, `WAVESPLIT`, `DESCHOIST`,
+/// `MEMFENCE` in `bitcode::d2`) run. Default on; `LARP_SHADER_D2=0` turns them off. Part of the
+/// translation: the shader cache keys on its value as read.
+pub(crate) fn shader_d2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(true))
+}
+
+/// Whether the wave-C barrier and serial-LDS clean-up passes
+/// (`bitcode::opt::wavec_barriers`) run on a console wave64 compute program
+/// split into host waves of 32. Default on; `LARP_WAVEC_BARRIERS=0` turns it
+/// off. Part of the translation: the shader cache keys on its value as read.
+pub(crate) fn wavec_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_WAVEC_BARRIERS").unwrap_or(true))
+}
+
+thread_local! {
+    /// For tests on this thread: [`mesh_f16_intrinsic_sram_enabled`], whatever the host and switches say.
+    static MESH_F16_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`mesh_fp16_io_enabled`], whatever the host and switches say.
+    static MESH_FP16_IO_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The value of the flag `name` in a `LARP_OPT_ACTIVE`-style list (`NAME=0,OTHER=1`; commas,
+/// semicolons or spaces between), `default` when the list does not name it. The last mention wins.
+pub(crate) fn parse_opt_active_flag_default(raw: &str, name: &str, default: bool) -> bool {
+    let mut out = default;
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+        let Some((k, v)) = tok.trim().split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case(name) {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => out = false,
+                "1" | "on" | "true" | "yes" => out = true,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether the console's f32 to f16 narrowing is one native `fptrunc`
+/// (`W6-MESH-F16-INTRINSIC-SRAM`; exact to nearest even, with a correction toward zero where
+/// the console rounds so) in place of the bit arithmetic: on when the host runs native 16-bit
+/// shader operations ([`host_native_16bit`]), unless `LARP_MESH_F16` is off or
+/// `LARP_OPT_ACTIVE` lists `W6-MESH-F16-INTRINSIC-SRAM=0`. The results are the console's bits.
+/// Part of the translation: the shader cache keys on the switches (`crate::SWITCHES`) and on
+/// [`host_native_16bit`].
+pub fn mesh_f16_intrinsic_sram_enabled() -> bool {
+    static SWITCHED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = MESH_F16_OVERRIDE.with(|o| o.get()) {
+        return on;
+    }
+    host_native_16bit()
+        && *SWITCHED_ON.get_or_init(|| {
+            let listed = parse_opt_active_flag_default(
+                &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+                "W6-MESH-F16-INTRINSIC-SRAM",
+                true,
+            );
+            larp_core::switch::asked("LARP_MESH_F16").unwrap_or(listed)
+        })
+}
+
+/// Runs `f` with [`mesh_f16_intrinsic_sram_enabled`] as `on` on this thread.
+pub fn with_mesh_f16_intrinsic_sram<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_override(&MESH_F16_OVERRIDE, on, f)
+}
+
+/// Whether 16-bit (f16, i16, u16) attributes handed between stages are native 16-bit
+/// signature types of the host programs (`W4-MESH-FP16-IO`): a vertex or mesh program's
+/// 16-bit outputs and a pixel program's flat 16-bit inputs are declared `half`/`i16`/`u16`
+/// (`OSG1`/`PSG1`/`ISG1`) and stored and loaded as they are, in place of a conversion to and
+/// from a 32-bit float. Off unless `LARP_OPT_ACTIVE` lists `W4-MESH-FP16-IO=1`, and only with
+/// [`mesh_f16_intrinsic_sram_enabled`]: the producer and the consumer of an element are
+/// translated apart, and the host builds a pipeline only when their types agree.
+pub fn mesh_fp16_io_enabled() -> bool {
+    static LISTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = MESH_FP16_IO_OVERRIDE.with(|o| o.get()) {
+        return on;
+    }
+    mesh_f16_intrinsic_sram_enabled()
+        && *LISTED.get_or_init(|| {
+            parse_opt_active_flag_default(
+                &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+                "W4-MESH-FP16-IO",
+                false,
+            )
+        })
+}
+
+/// Runs `f` with [`mesh_fp16_io_enabled`] as `on` on this thread.
+pub fn with_mesh_fp16_io<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_override(&MESH_FP16_IO_OVERRIDE, on, f)
+}
+
+/// Runs `f` with the thread-local test override `cell` set to `on`, restoring it after.
+fn with_override<R>(
+    cell: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.with(|o| o.set(self.1));
+        }
+    }
+    let _restore = Restore(cell, cell.with(|o| o.replace(Some(on))));
+    f()
+}
+
+thread_local! {
+    /// For tests on this thread: override the lighting-gate switches.
+    #[cfg(test)]
+    static GATES_TEST: std::cell::Cell<[Option<bool>; 2]> = const { std::cell::Cell::new([None; 2]) };
+}
+
+/// Runs `f` with `LARP_WAVE_FAST_SKIP` as `on` for this thread.
+#[cfg(test)]
+pub fn with_wave_fast_skip<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = GATES_TEST.replace([Some(on), None]);
+    let r = f();
+    GATES_TEST.set(old);
+    r
+}
+
+/// Whether `guarded.rs` adds dynamic `waveAnyTrue` fast-skip branches (`LARP_WAVE_FAST_SKIP`).
+/// On unless the host is AMD's; `0`/`off` disables. Part of the translation.
+pub fn wave_fast_skip_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GATES_TEST.get()[0] {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_WAVE_FAST_SKIP"))
+        .unwrap_or(!lower::host_is_amd())
+}
+
+/// Whether `guarded.rs` may place fast-skip gates inside natural loops
+/// (`LARP_LOOP_LIGHTING_GATES`). On unless the host is AMD's. Part of the translation.
+pub fn loop_lighting_gates_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_LOOP_LIGHTING_GATES"))
+        .unwrap_or(!lower::host_is_amd())
+}
+
+/// Master switch for `guarded.rs` (`LARP_LIGHTING_GATES`); unset follows
+/// [`wave_fast_skip_enabled`]. Part of the translation.
+pub fn lighting_gates_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_LIGHTING_GATES"))
+        .unwrap_or_else(wave_fast_skip_enabled)
+}
+
+/// Opt-in gating of uniform-only branches in pixel stages (`LARP_PIXEL_WAVE_SKIP=1`, default
+/// off). Part of the translation.
+pub fn pixel_wave_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PIXEL_WAVE_SKIP"))
+}
+
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
 /// Only the literal `LARP_MESH_EDGE_FLAGS=1` enables this translation
 /// setting, through the shared exact-word reader: it trims the surrounding
@@ -329,6 +496,59 @@ pub fn mesh_edge_flags() -> bool {
 pub fn defer_pixel_discards() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
+}
+
+/// Whether `FLM3` removes the zero guard of a console `legacy_mul` whose factors are proven
+/// free of Inf and NaN (`LARP_FLM3`, [`larp_core::switch::asked`]): on unless set off. Part of
+/// the translation: the shader cache keys on it.
+pub(crate) fn flm3_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_FLM3"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`flm3_fast_enabled`].
+    pub(crate) static TEST_FLM3_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `FLM3` also uses the shallow non-finite check (`LARP_FLM3_FAST`), keeping the guards
+/// inside `isSpecialFloat` / ordered-compare cones: on unless set off, and off on an AMD host.
+/// Read only with `LARP_FLM3_SIGN_EXACT` off.
+pub(crate) fn flm3_fast_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FLM3_FAST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_FLM3_FAST"))
+        .unwrap_or_else(|| !lower::host_is_amd())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`flm3_sign_exact`].
+    pub(crate) static TEST_FLM3_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `FLM3` keeps the console's result bit for bit (`LARP_FLM3_SIGN_EXACT`): on unless set
+/// off. On, a legacy multiply loses its zero guard only where neither factor can be zero (or
+/// both are one value), which needs no assumption about the data. Off, it also loses it where
+/// both factors are provably free of Inf and NaN (a factor read from memory counts as free of
+/// them), which gives -0 for a zero times a factor of the other sign, and Inf or NaN where a
+/// stored Inf or NaN meets a zero.
+pub(crate) fn flm3_sign_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FLM3_EXACT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_FLM3_SIGN_EXACT"))
+        .unwrap_or(true)
 }
 
 /// The digits of a `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` value and
@@ -2134,18 +2354,25 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+    let sig = |fourcc, native_16bit| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
-            Some(part) => signature(part.data),
+            Some(part) => signature_with(part.data, native_16bit),
             None => Ok(Vec::new()),
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
+    // 16-bit attributes are native 16-bit types where a program hands them to the pixel stage
+    // (a vertex or mesh program) or takes them (a pixel program): the host links stages only
+    // when their types agree. The geometry stages made between a vertex and a pixel program
+    // (`rect_list_gs`, `barycentric_gs`) hand them on as the type they are.
+    let native_io = mesh_fp16_io_enabled();
+    let mut inputs = sig(FourCC::ISG1, pixel && native_io)?;
     if pixel && !lower::host_barycentrics() {
         inputs.retain(|e| e.kind != 28);
     }
-    let mut outputs = sig(FourCC::OSG1)?;
+    let mesh = native.stage == HwStage::Ms;
+    let feeds_pixel = matches!(native.stage, HwStage::Vs | HwStage::Ms);
+    let mut outputs = sig(FourCC::OSG1, feeds_pixel && native_io)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -2168,10 +2395,17 @@ fn emit_program(
             (13, _) => 1,
             // Until a read says which mode (`lower`).
             (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         });
+    }
+    // A native 16-bit element is one a program reads flat, bits for bits: the host's own
+    // interpolation of halves is not the console's (f32 arithmetic on the halves).
+    for e in if pixel { &mut inputs } else { &mut outputs } {
+        if e.is_16bit() && e.interp != 1 {
+            e.widen_16bit();
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -2185,7 +2419,7 @@ fn emit_program(
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
+    let mut prims = sig(FourCC::PSG1, mesh && native_io)?;
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
@@ -2325,6 +2559,18 @@ fn psv_interps(
 
 /// The rows of an `ISG1`/`OSG1` part.
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    signature_with(part, false)
+}
+
+/// The rows of an already-emitted host `ISG1`/`OSG1` part, keeping the native 16-bit
+/// component types its stage declared.
+#[allow(dead_code)]
+pub(super) fn host_signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    signature_with(part, true)
+}
+
+/// [`signature`], with `native_16bit` keeping 16-bit user elements 16-bit (u16, i16, f16).
+fn signature_with(part: &[u8], native_16bit: bool) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
@@ -2385,6 +2631,9 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         let comp = match (kind, raw) {
             // DXIL declares the front face a uint (the validator insists).
             (13, _) => 5,
+            (0, 4) if native_16bit => 3,
+            (0, 5) if native_16bit => 2,
+            (0, 6) if native_16bit => 8,
             (_, 1 | 4) => 5,
             (_, 2 | 5) => 4,
             (_, 3 | 6) => 9,
@@ -3592,5 +3841,30 @@ mod loop_report_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_f16_switch_tests {
+    use super::parse_opt_active_flag_default as flag;
+
+    #[test]
+    fn a_listed_flag_overrides_the_default_and_the_last_mention_wins() {
+        let name = "W6-MESH-F16-INTRINSIC-SRAM";
+        assert!(flag("", name, true));
+        assert!(!flag("", name, false));
+        assert!(!flag("W6-MESH-F16-INTRINSIC-SRAM=0", name, true));
+        assert!(!flag("OTHER=1, w6-mesh-f16-intrinsic-sram=off", name, true));
+        assert!(flag("W6-MESH-F16-INTRINSIC-SRAM=0;W6-MESH-F16-INTRINSIC-SRAM=yes", name, false));
+        assert!(flag("W6-MESH-F16-INTRINSIC-SRAM=maybe", name, true));
+        assert!(flag("W6-MESH-F16-INTRINSIC-SRAM-X=0", name, true));
+    }
+
+    #[test]
+    fn the_override_beats_the_host_and_is_restored() {
+        let before = super::mesh_f16_intrinsic_sram_enabled();
+        assert!(super::with_mesh_f16_intrinsic_sram(true, super::mesh_f16_intrinsic_sram_enabled));
+        assert!(!super::with_mesh_f16_intrinsic_sram(false, super::mesh_f16_intrinsic_sram_enabled));
+        assert_eq!(super::mesh_f16_intrinsic_sram_enabled(), before);
     }
 }

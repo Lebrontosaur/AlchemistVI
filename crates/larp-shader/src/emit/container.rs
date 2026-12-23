@@ -10,7 +10,7 @@ pub(crate) struct SigElement {
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).
     pub kind: u8,
-    /// DXIL component type (4 i32, 5 u32, 9 f32, 1 i1).
+    /// DXIL component type (2 i16, 3 u16, 4 i32, 5 u32, 8 f16, 9 f32, 1 i1).
     pub comp: u8,
     /// DXIL interpolation mode (0 for none).
     pub interp: u8,
@@ -50,10 +50,29 @@ impl SigElement {
         }
     }
 
+    /// Whether the element is a native 16-bit type of the host program (f16, i16, u16).
+    pub fn is_16bit(&self) -> bool {
+        matches!(self.comp, 2 | 3 | 8)
+    }
+
+    /// A native 16-bit element as the 32-bit one of the same type class (f16 as f32, u16 as u32,
+    /// i16 as i32).
+    pub fn widen_16bit(&mut self) {
+        self.comp = match self.comp {
+            8 => 9,
+            3 => 5,
+            2 => 4,
+            comp => comp,
+        };
+    }
+
     fn sig_comp(&self) -> u32 {
         match self.comp {
             1 | 5 => 1, // bool and u32
             4 => 2,
+            3 => 4, // u16
+            2 => 5, // i16
+            8 => 6, // f16
             9 => 3,
             _ => 0,
         }

@@ -2,11 +2,9 @@
 
 ## Supported builds
 
-This policy covers the latest official release on this repo's **Releases** page. Older
-builds, forks, community launchers, repacks and re-uploads are not covered.
-
-AlchemistVI is shared as it is. There is no support, and no guarantee of security fixes or
-of a reply.
+Only the latest official release on this repo's **Releases** page is current. Any fixes come
+out as a new release, so use the newest one. Older builds, forks, community launchers,
+repacks and re-uploads are not covered by this policy.
 
 ## Scope
 
@@ -18,8 +16,9 @@ DRM bypasses, and anything that needs a pirated or modified copy of the game.
 ## If you find a vulnerability
 
 - Don't post working exploits, tokens, personal data or binaries in public.
-- This repo has no private report form, and there is no bug bounty.
-- The code is GPL-3.0-or-later, so you're free to fix the problem in your own copy.
+- There is currently no private report form or bug bounty.
+- The full source is here under GPL-3.0-or-later, so anyone can check it or fix a problem in
+  their own copy.
 
 ## Verifying a download
 

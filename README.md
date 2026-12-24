@@ -30,7 +30,7 @@ No game files included. Bring your own copy.
 
 If the game dies with `0x887A0006`, run `AlchemistVI.exe tdr --delay 10` once in an Administrator terminal, then reboot.
 
-## Best settings (please just use these)
+## Best settings imo for stability and performance 
 
 | Setting | Use | Why |
 |---|---|---|
